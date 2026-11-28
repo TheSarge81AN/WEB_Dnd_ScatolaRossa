@@ -12,6 +12,7 @@ import db_backend
 
 
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+PRESENCE_TTL_SECONDS = 90
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 ADMIN_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.&-]{1,64}$")
 
@@ -39,6 +40,7 @@ class WebAuthStore:
 					token_hash TEXT PRIMARY KEY,
 					user_id INTEGER NOT NULL,
 					expires_at INTEGER NOT NULL,
+					last_seen_at INTEGER NOT NULL DEFAULT 0,
 					FOREIGN KEY (user_id) REFERENCES web_users(id) ON DELETE CASCADE
 				);
 				CREATE TABLE IF NOT EXISTS web_character_owners (
@@ -65,6 +67,9 @@ class WebAuthStore:
 					FOREIGN KEY (user_id) REFERENCES web_users(id) ON DELETE CASCADE
 				);
 			""")
+			if "last_seen_at" not in conn.table_columns("web_sessions"):
+				conn.execute("ALTER TABLE web_sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0")
+			conn.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_presence ON web_sessions (user_id, last_seen_at)")
 			if self.remote:
 				conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_web_users_username_ci ON web_users (LOWER(username))")
 				conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_web_character_name_ci ON web_character_owners (LOWER(character_name))")
@@ -322,11 +327,12 @@ class WebAuthStore:
 	def create_session(self, user_id):
 		token = secrets.token_urlsafe(32)
 		token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
-		expires_at = int(time.time()) + SESSION_TTL_SECONDS
+		now = int(time.time())
+		expires_at = now + SESSION_TTL_SECONDS
 		with self._connect() as conn:
 			conn.execute(
-				"INSERT INTO web_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-				(token_hash, user_id, expires_at)
+				"INSERT INTO web_sessions (token_hash, user_id, expires_at, last_seen_at) VALUES (?, ?, ?, ?)",
+				(token_hash, user_id, expires_at, now)
 			)
 		return token
 
@@ -367,6 +373,37 @@ class WebAuthStore:
 		token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
 		with self._connect() as conn:
 			conn.execute("DELETE FROM web_sessions WHERE token_hash = ?", (token_hash,))
+
+	def update_presence(self, token):
+		token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+		now = int(time.time())
+		with self._connect() as conn:
+			cursor = conn.execute(
+				"UPDATE web_sessions SET last_seen_at = ? WHERE token_hash = ? AND expires_at > ?",
+				(now, token_hash, now)
+			)
+			return cursor.rowcount == 1
+
+	def online_adventure_ids(self):
+		now = int(time.time())
+		with self._connect() as conn:
+			rows = conn.execute("""
+				SELECT DISTINCT o.adventure_id FROM web_adventure_owners o
+				JOIN web_sessions s ON s.user_id = o.user_id
+				WHERE s.expires_at > ? AND s.last_seen_at > ?
+			""", (now, now - PRESENCE_TTL_SECONDS)).fetchall()
+		return {row["adventure_id"] for row in rows}
+
+	def is_adventure_owner_online(self, adventure_id):
+		now = int(time.time())
+		with self._connect() as conn:
+			row = conn.execute("""
+				SELECT 1 FROM web_adventure_owners o
+				JOIN web_sessions s ON s.user_id = o.user_id
+				WHERE o.adventure_id = ? AND s.expires_at > ? AND s.last_seen_at > ?
+				LIMIT 1
+			""", (adventure_id, now, now - PRESENCE_TTL_SECONDS)).fetchone()
+		return row is not None
 
 	def owns_character(self, user_id, character_name):
 		with self._connect() as conn:

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import sys
@@ -10,14 +11,17 @@ import tempfile
 import threading
 import uuid
 import webbrowser
+import zipfile
 from contextlib import ExitStack, redirect_stdout
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import db_backend
 import dnd_fork as game
+import regole_aggiuntive
+import regole_sessione
 import web_auth
 
 
@@ -83,7 +87,7 @@ LOCK = threading.Lock()
 ADVENTURE_LOCKS_LOCK = threading.Lock()
 ADVENTURE_LOCKS = {}
 RAZZE_PERSONAGGIO = ("Umano", "Elfo", "Nano", "Halfling")
-CLASSI_RAZZA_BECMI = {"2", "3", "7"}
+RAZZA_PER_CLASSE_BECMI = {"2": "Elfo", "3": "Nano", "7": "Halfling"}
 game.migra_json_in_sqlite(DB)
 
 
@@ -110,8 +114,20 @@ def api_key_status():
     return {"configured": bool(active_key), "source": source, "masked": masked}
 
 
+def strip_ansi_codes(value):
+    if isinstance(value, str):
+        return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
+    if isinstance(value, dict):
+        return {strip_ansi_codes(key): strip_ansi_codes(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [strip_ansi_codes(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(strip_ansi_codes(item) for item in value)
+    return value
+
+
 def json_response(handler, status, data, headers=None):
-    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(strip_ansi_codes(data), ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(payload)))
@@ -149,14 +165,99 @@ def character_view(character):
         "razza": character.get("razza", "Umano"),
         "livello": character["livello"],
         "allineamento": character["allineamento"],
-        "deceduto": bool(character.get("deceduto", False) or character["pf_attuali"] <= 0),
+        "deceduto": bool(character.get("deceduto", False)),
         "avventura_morte": character.get("avventura_morte", ""),
         "pf_attuali": character["pf_attuali"],
         "pf_max": character["pf_max"],
         "ca": character["ca"],
         "mo": character["mo"],
         "pe": character["pe"],
+        "livello_disponibile": game.livello_disponibile(character),
     }
+
+
+EDITABLE_CHARACTER_FIELDS = (
+    "livello", "allineamento", "forza", "intelligenza", "saggezza", "destrezza",
+    "costituzione", "carisma", "pf_attuali", "pf_max", "ca", "mo", "pe",
+    "deceduto", "equip", "incantesimi_appresi", "incantesimi_memorizzati", "slot_usati",
+)
+
+
+def editable_character_view(hero):
+    return {field: hero[field] for field in EDITABLE_CHARACTER_FIELDS}
+
+
+def validate_character_edit(hero, changes, adventure):
+    if not isinstance(changes, dict) or not changes or set(changes) - set(EDITABLE_CHARACTER_FIELDS):
+        raise ValueError("Seleziona almeno un campo modificabile valido.")
+    result = dict(hero)
+    limits = {
+        "livello": (1, 36 if hero.get("immortale") else game.trova_dati_classe(hero["classe"])["max_liv"]),
+        "pf_attuali": (0, 1000000), "pf_max": (1, 1000000), "ca": (-100, 100),
+        "mo": (0, 1000000000), "pe": (0, 1000000000),
+        **{field: (1, 100) for field in ("forza", "intelligenza", "saggezza", "destrezza", "costituzione", "carisma")},
+    }
+    for field, value in changes.items():
+        if field in limits:
+            low, high = limits[field]
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"Valore non valido per {field}: inserisci un intero tra {low} e {high}.")
+        elif field == "allineamento":
+            if value not in ("Legale", "Neutrale", "Caotico"):
+                raise ValueError("Allineamento non valido.")
+        elif field == "deceduto":
+            if type(value) is not bool:
+                raise ValueError("Stato di morte non valido.")
+        elif field in ("equip", "incantesimi_appresi", "incantesimi_memorizzati"):
+            if (not isinstance(value, list) or len(value) > 200 or
+                    any(not isinstance(item, str) or not item.strip() or len(item) > 200 for item in value)):
+                raise ValueError(f"Elenco non valido per {field}.")
+            value = [item.strip() for item in value]
+        elif field == "slot_usati":
+            if not isinstance(value, dict) or any(
+                not isinstance(key, str) or key not in tuple(str(n) for n in range(1, 10)) or
+                type(count) is not int or count < 0 or count > 100 for key, count in value.items()
+            ):
+                raise ValueError("Slot usati non validi: indica un oggetto JSON con cerchi da 1 a 9 e conteggi interi non negativi.")
+        result[field] = value
+    if result["pf_attuali"] > result["pf_max"]:
+        raise ValueError("I PF attuali non possono superare i PF massimi.")
+    if result["deceduto"] and result["pf_attuali"] > 0:
+        raise ValueError("Un personaggio deceduto deve avere 0 PF.")
+    if not result["deceduto"] and result["pf_attuali"] == 0 and "morte_5e" not in regole_sessione.regole_attive(adventure):
+        raise ValueError("Senza tiri salvezza contro morte un personaggio a 0 PF è deceduto.")
+    slots = game.slot_incantesimi_per_cerchio(result["classe"], result["livello"], result.get("immortale", False))
+    if "slot_usati" in changes or "livello" in changes:
+        if any(count > slots.get(int(circle), 0) for circle, count in result["slot_usati"].items()):
+            raise ValueError("Gli slot usati superano quelli disponibili per classe e livello.")
+    if "incantesimi_appresi" in changes:
+        classe = result["classe"].lower()
+        tipo_appreso = "arcano" if classe in ("mago", "elfo") else "divino" if classe in ("chierico", "druido", "paladino") else None
+        learned = result["incantesimi_appresi"]
+        if len(set(learned)) != len(learned):
+            raise ValueError("Gli incantesimi appresi non possono contenere duplicati.")
+        for spell in learned:
+            info = game.INCANTESIMI_DATABASE.get(spell)
+            if not info or info["tipo"] != tipo_appreso:
+                raise ValueError(f"Incantesimo non valido per la classe: {spell}.")
+    if "incantesimi_memorizzati" in changes or "livello" in changes or "incantesimi_appresi" in changes:
+        tipo = "arcano" if result["classe"].lower() in ("mago", "elfo") else "divino"
+        counts = {}
+        for spell in result["incantesimi_memorizzati"]:
+            info = game.INCANTESIMI_DATABASE.get(spell)
+            if not info or info["tipo"] != tipo or info["cerchio"] not in slots:
+                raise ValueError(f"Incantesimo non disponibile per questo personaggio: {spell}.")
+            if spell not in result["incantesimi_appresi"]:
+                raise ValueError(f"Incantesimo preparato ma non appreso: {spell}. Correggi entrambi gli elenchi.")
+            circle = info["cerchio"]
+            counts[circle] = counts.get(circle, 0) + 1
+            if counts[circle] > slots[circle]:
+                raise ValueError(f"Troppi incantesimi preparati per il cerchio {circle}.")
+    if result["deceduto"] and not hero.get("deceduto"):
+        result["avventura_morte"] = adventure["titolo"]
+    elif not result["deceduto"]:
+        result["avventura_morte"] = ""
+    return result
 
 
 def adventure_view(adventure):
@@ -169,6 +270,7 @@ def adventure_view(adventure):
         "data": adventure.get("data", ""),
         "modulo_pdf": adventure.get("modulo_pdf", ""),
         "modalita": adventure.get("stato_dungeon", {}).get("modalita_gioco", game.MODALITA_GIOCO),
+        "regole_aggiuntive": adventure.get("stato_dungeon", {}).get("regole_aggiuntive", []),
         "storia": [
             {
                 "role": message["role"],
@@ -194,6 +296,93 @@ def get_party(adventure, characters):
     return party
 
 
+def action_actor_override(action, party_names):
+    stripped = action.strip()
+    if not stripped:
+        return None
+    for name in sorted(party_names, key=len, reverse=True):
+        if stripped[:len(name)].casefold() != name.casefold():
+            continue
+        remainder = stripped[len(name):]
+        if not remainder or not (remainder[0].isspace() or remainder[0] in ":,-—"):
+            continue
+        actor_action = remainder.lstrip(" \\t:,-—").strip()
+        if actor_action:
+            return name, actor_action
+    return None
+
+
+def parse_party_action_lines(action, party_names):
+    lines = [line.strip() for line in action.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+
+    parsed = [action_actor_override(line, party_names) for line in lines]
+    if any(item is None for item in parsed):
+        return []
+    return parsed
+
+
+def is_unverified_spell_cast(action):
+    text = action.casefold()
+    casting_verb = r"\b(?:lancia|lancio|lanciare|lanciamo|lanciate|cast|casts|casta|castare)\b"
+    spell_names = sorted(game.INCANTESIMI_DATABASE, key=len, reverse=True)
+    mentions_spell = any(spell.casefold() in text for spell in spell_names)
+    mentions_spellcasting = re.search(r"\bincantesim\w*\b", text) is not None
+    return (mentions_spell or mentions_spellcasting) and re.search(casting_verb, text) is not None
+
+
+def resolve_web_spell_cast(action, party, actor_name):
+    command, _, spell_query = action.strip().partition(" ")
+    if command.casefold() not in ("/lancia", "/cast"):
+        return False, "", ""
+
+    actor = next((hero for hero in party if hero["nome"].casefold() == actor_name.casefold()), None)
+    if actor is None:
+        return True, "Personaggio non trovato nel party.", ""
+
+    available = actor.get("incantesimi_memorizzati", [])
+    if not spell_query.strip():
+        spells = ", ".join(available) if available else "nessuno"
+        return True, f"Sintassi: {actor['nome']}: /lancia <incantesimo>. Preparati disponibili: {spells}.", ""
+
+    query = spell_query.strip().casefold()
+    matches = [spell for spell in available if query == spell.casefold()]
+    if not matches:
+        matches = [spell for spell in available if query in spell.casefold()]
+    if len(matches) != 1:
+        spells = ", ".join(available) if available else "nessuno"
+        message = (
+            f"Incantesimo non preparato o non univoco per {actor['nome']}. "
+            f"Incantesimi preparati disponibili: {spells}."
+        )
+        return True, message, ""
+
+    spell = matches[0]
+    if spell not in game.incantesimi_disponibili_per_eroe(actor):
+        return True, f"L'incantesimo {spell} non è appreso o non è disponibile per questo personaggio; lancio annullato.", ""
+    spell_data = game.INCANTESIMI_DATABASE.get(spell)
+    if not spell_data:
+        return True, f"L'incantesimo {spell} non ha dati validi nel catalogo; lancio annullato.", ""
+
+    slots = game.slot_incantesimi_per_cerchio(
+        actor["classe"], actor["livello"], actor.get("immortale", False)
+    )
+    circle = spell_data["cerchio"]
+    used = actor.setdefault("slot_usati", {}).get(str(circle), 0)
+    total = slots.get(circle, 0)
+    if total <= 0 or used >= total:
+        return True, f"Nessuno slot disponibile per l'incantesimo {spell}; lancio annullato.", ""
+
+    actor["slot_usati"][str(circle)] = used + 1
+    actor["incantesimi_memorizzati"].remove(spell)
+    authorized_action = (
+        f"[LANCIO INCANTESIMO AUTORIZZATO DAL MOTORE: {actor['nome']} lancia {spell} "
+        f"(cerchio {circle}); uno slot consumato. Effetto catalogato: {spell_data['desc']}]"
+    )
+    return True, "", authorized_action
+
+
 def capture_console(callback):
     output = io.StringIO()
     with redirect_stdout(output):
@@ -202,7 +391,122 @@ def capture_console(callback):
     return text, result
 
 
-def execute_slash(adventure, party, action):
+def web_export_kind(action):
+    command = " ".join(str(action).strip().lower().split())
+    if command in ("/help pdf", "/comandi pdf", "/esporta manuale", "/esporta comandi", "/esporta help"):
+        return "manual"
+    if command in ("/scheda pdf", "/schedapdf"):
+        return "character"
+    if command in ("/esporta scheda", "/esporta schede", "/esporta schedapdf"):
+        return "sheets"
+    if command.startswith(("/mappa pdf", "/mappapdf")) or command in ("/esporta mappa", "/esporta mappapdf", "/export mappa"):
+        return "map"
+    if command == "/salva_cronaca" or command.startswith(("/esporta", "/export")):
+        return "chronicle"
+    return None
+
+
+def create_web_export(kind, adventure, party):
+    if kind == "manual":
+        _, path = capture_console(lambda: game.aggiorna_manuale_comandi_pdf(forza=True, silenzioso=False))
+    elif kind == "character":
+        _, path = capture_console(lambda: game.esporta_scheda_pdf_a4(party[0]))
+    elif kind == "sheets":
+        _, path = capture_console(lambda: [game.esporta_scheda_pdf_a4(hero) for hero in party])
+    elif kind == "map":
+        _, path = capture_console(lambda: game.esporta_mappa_pdf_a4(adventure, party))
+    else:
+        _, path = capture_console(lambda: game.esporta_cronaca_avventura(DB, adventure, party))
+
+    paths = path if isinstance(path, list) else [path]
+    allowed_directories = {
+        os.path.realpath(ROOT),
+        *(os.path.realpath(os.path.join(ROOT, directory)) for directory in ("mappe", "schede", "cronache")),
+    }
+    for artifact_path in paths:
+        if not isinstance(artifact_path, str) or not os.path.isfile(artifact_path):
+            raise FileNotFoundError("L'esportazione non ha prodotto un file scaricabile.")
+        resolved_path = os.path.realpath(artifact_path)
+        if os.path.dirname(resolved_path) not in allowed_directories:
+            raise ValueError("Il file generato si trova fuori dalle cartelle di esportazione consentite.")
+
+    if not paths:
+        raise FileNotFoundError("Nessun file è stato generato.")
+    if len(paths) == 1:
+        artifact_path = os.path.realpath(paths[0])
+        filename = os.path.basename(artifact_path)
+        content_type = "application/pdf" if filename.lower().endswith(".pdf") else "text/markdown; charset=utf-8"
+        with open(artifact_path, "rb") as artifact:
+            return filename, content_type, artifact.read()
+
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        used_names = set()
+        for index, artifact_path in enumerate(paths, start=1):
+            filename = os.path.basename(artifact_path)
+            archive_name = filename
+            if archive_name in used_names:
+                stem, extension = os.path.splitext(filename)
+                archive_name = f"{stem}_{index}{extension}"
+            used_names.add(archive_name)
+            archive.write(artifact_path, archive_name)
+    return "schede_personaggi.zip", "application/zip", archive_buffer.getvalue()
+
+
+REST_MARKER = re.compile(r"\[ESITO DM:\s*RIPOSO\b[^\]\r\n]*\]", re.IGNORECASE)
+REST_PROMPT = (
+    "\nRIPOSO NARRATIVO: se in questa risposta decidi che uno o più personaggi hanno COMPLETATO "
+    "una o più notti intere di riposo, aggiungi un solo marcatore interno "
+    "[ESITO DM: RIPOSO|NomeEsatto1,NomeEsatto2|N], con i soli personaggi che hanno completato "
+    "tutte le N notti (da 1 a 30). Non includere i deceduti. Non emetterlo per riposi previsti, "
+    "iniziati o interrotti, né per riposi già registrati nella cronaca o per narrare un comando /regola. "
+    "Il motore calcola guarigione e slot e rimuove il marcatore. Riporta nei riquadri i PF prima "
+    "del recupero: il motore li aggiornerà.\n"
+)
+
+
+def applica_riposo_lungo_web(adventure, heroes, nights=1):
+    if "riposo_5e" not in regole_sessione.regole_attive(adventure):
+        return game.applica_riposo_lungo_becmi(heroes, nights)
+    report = []
+    for _ in range(nights):
+        for hero in heroes:
+            if hero.get("deceduto"):
+                continue
+            report.append(regole_sessione.esegui_comando(
+                adventure, heroes, f"/regola riposo lungo {shlex.quote(hero['nome'])}",
+                game.trova_dati_classe, game.slot_incantesimi_per_cerchio,
+            ))
+            if hero["pf_attuali"] > 0:
+                adventure["stato_dungeon"]["stato_regole_deterministiche"].setdefault(
+                    "tiri_salvezza_morte", {}
+                ).pop(hero["nome"], None)
+    return report
+
+
+def applica_riposo_narrato(response, adventure, party, consentito=True):
+    markers = list(REST_MARKER.finditer(response))
+    if not markers:
+        return response
+    response = REST_MARKER.sub("", response).strip()
+    match = re.fullmatch(r"\[ESITO DM:\s*RIPOSO\|([^|\]\r\n]+)\|(\d+)\]", markers[0].group(), re.IGNORECASE)
+    names = [name.strip() for name in match.group(1).split(",")] if match else []
+    by_name = {hero["nome"].casefold(): hero for hero in party}
+    keys = [name.casefold() for name in names]
+    valid = (consentito and len(markers) == 1 and match and 1 <= int(match.group(2)) <= 30
+             and all(key in by_name and not by_name[key].get("deceduto") for key in keys)
+             and len(keys) == len(set(keys)))
+    if not valid:
+        return response + "\n\n[Il riposo non è stato applicato: esito del DM non valido o ambiguo. Usa /riposo lungo se necessario.]"
+    heroes = [by_name[key] for key in keys]
+    report = applica_riposo_lungo_web(adventure, heroes, int(match.group(2)))
+    for hero in heroes:
+        pattern = rf"(\[\s*{re.escape(hero['nome'])}\s*\|\s*PF:\s*)-?\d+(\s*/\s*\d+)"
+        response = re.sub(pattern, lambda m: f"{m.group(1)}{hero['pf_attuali']}{m.group(2)}", response, flags=re.IGNORECASE)
+    return response + "\n\n[Riposo completato - risultato del motore]\n" + "\n".join(report)
+
+
+def execute_slash(adventure, party, action, actor_name=None):
     stripped = action.strip()
     lower = stripped.lower()
     eroi = party
@@ -211,7 +515,22 @@ def execute_slash(adventure, party, action):
         if lower in ("/help pdf", "/comandi pdf"):
             text, _ = capture_console(lambda: game.aggiorna_manuale_comandi_pdf(forza=True, silenzioso=False))
         else:
-            text = game.HELP_TESTO
+            text = game.HELP_TESTO + (
+                "\n\nComandi web per il DM:\n"
+                "  /dm <messaggio>   Domanda o correzione fuori gioco, anche su più righe.\n"
+                "  /info <messaggio> Alias di /dm.\n"
+                "  /magia [personaggio] o /grimorio [personaggio]   Slot, preparati e incantesimi appresi.\n"
+                "  /catalogo [personaggio]   Catalogo generale della classe, anche non appreso.\n"
+                "  /livello   Verifica e applica eventuali avanzamenti dovuti per PE senza consumare un turno.\n"
+                "  Nome: /memorizza <incantesimo> [| <preparato>]   Prepara o sostituisce un incantesimo dello stesso cerchio."
+            )
+        return True, text
+
+    if lower in ("/livello", "/levelup"):
+        selected = next((hero for hero in eroi if hero["nome"].casefold() == (actor_name or "").casefold()), None)
+        if selected is None:
+            return True, "Personaggio non trovato nel party."
+        text, _ = capture_console(lambda: game.verifica_livello_comando(selected))
         return True, text
 
     if lower.startswith(("/inventario", "/zaino", "/equip")):
@@ -224,25 +543,87 @@ def execute_slash(adventure, party, action):
             text, _ = capture_console(lambda: game.mostra_inventario_party(eroi))
         return True, text
 
-    if lower in ("", "/magia", "/incantesimi", "/grimorio", "/spells"):
-        text, _ = capture_console(lambda: game.mostra_grimorio_e_incantesimi(eroi[0]))
+    if lower == "/catalogo" or lower.startswith("/catalogo "):
+        name = stripped[len("/catalogo"):].strip() or actor_name or ""
+        selected = next((hero for hero in eroi if hero["nome"].casefold() == name.casefold()), None)
+        if selected is None:
+            return True, f"Personaggio non trovato: {name}."
+        classe = selected["classe"].casefold()
+        tipo = "arcano" if classe in ("mago", "elfo") else "divino" if classe in ("chierico", "druido", "paladino") else None
+        if tipo is None:
+            return True, f"{selected['nome']} non ha un catalogo di incantesimi per la sua classe."
+        lines = [f"Catalogo generale {tipo} (non indica gli incantesimi appresi):"]
+        lines.extend(f"  {nome} ({info['cerchio']}° cerchio) — {info['desc']}"
+                     for nome, info in game.INCANTESIMI_DATABASE.items() if info["tipo"] == tipo)
+        lines.append("Il creatore può aggiornare gli incantesimi appresi con la matita nel pannello Partita.")
+        return True, "\n".join(lines)
+
+    magic_commands = ("/magia", "/incantesimi", "/grimorio", "/spells")
+    magic_command = next((command for command in magic_commands if lower == command or lower.startswith(command + " ")), None)
+    if magic_command:
+        name = stripped[len(magic_command):].strip()
+        spellcasters = [
+            hero for hero in eroi
+            if game.slot_incantesimi_per_cerchio(
+                hero["classe"], hero["livello"], hero.get("immortale", False)
+            )
+        ]
+        if name:
+            selected = next((hero for hero in eroi if hero["nome"].casefold() == name.casefold()), None)
+            if selected is None:
+                return True, f"Personaggio non trovato: {name}."
+        else:
+            selected = spellcasters[0] if spellcasters else (eroi[0] if eroi else None)
+        if selected is None:
+            return True, "Nessun personaggio disponibile nel party."
+        text, _ = capture_console(lambda: game.mostra_grimorio_e_incantesimi(selected))
+        return True, text
+
+    if lower == "/regola" or lower.startswith("/regola "):
+        text, _ = capture_console(lambda: print(game.esegui_comando_regola(adventure, eroi, stripped)))
         return True, text
 
     if lower.startswith("/lancia"):
         text, _ = capture_console(lambda: game.gestisci_comando_lancia(DB, eroi, adventure, stripped))
         return True, text
 
-    if lower.startswith("/memorizza"):
-        text, _ = capture_console(lambda: game.memorizza_incantesimo_eroe(DB, eroi[0]))
-        return True, text
+    if lower == "/memorizza" or lower.startswith("/memorizza "):
+        selected = next((hero for hero in eroi if hero["nome"].casefold() == (actor_name or "").casefold()), None)
+        if selected is None:
+            return True, "Personaggio non trovato nel party."
+        query = stripped[len("/memorizza"):].strip()
+        if not query:
+            return True, f"Uso: {selected['nome']}: /memorizza <nome incantesimo> [| <incantesimo da sostituire>]. Consulta /magia {selected['nome']} per gli incantesimi appresi."
+        parts = [part.strip() for part in query.split("|")]
+        if len(parts) > 2 or any(not part for part in parts):
+            return True, "Sintassi: /memorizza <nuovo incantesimo> [| <incantesimo da sostituire>]."
+        query = parts[0]
+        previous = parts[1] if len(parts) == 2 else ""
+        available = game.incantesimi_disponibili_per_eroe(selected)
+        matches = [name for name in available if name.casefold() == query.casefold()]
+        if not matches:
+            matches = [name for name in available if query.casefold() in name.casefold()]
+        if len(matches) != 1:
+            return True, "Incantesimo non appreso, non disponibile o non univoco. Consulta /magia."
+        spell = matches[0]
+        try:
+            return True, game.prepara_incantesimo(selected, spell, previous)
+        except ValueError as exc:
+            return True, str(exc)
 
     if lower.startswith("/torcia"):
         subcmd = stripped[len("/torcia"):].strip()
-        text, _ = capture_console(lambda: game.gestisci_comando_torcia(DB, eroi, adventure, subcmd))
+        text, _ = capture_console(
+            lambda: game.gestisci_comando_torcia(DB, eroi, adventure, subcmd, actor_name=actor_name)
+        )
         return True, text
 
-    if lower.startswith("/ambiente"):
+    if lower == "/ambiente" or lower.startswith("/ambiente "):
         subcmd = stripped[len("/ambiente"):].strip()
+        valid = ("taverna", "locanda", "osteria", "luce", "citta", "città", "villaggio", "giorno", "sole",
+                 "dungeon", "sotterraneo", "cripta", "caverna", "buio", "notte", "auto", "ripristina", "reset")
+        if subcmd.casefold() not in valid:
+            return True, "Uso: /ambiente taverna, citta, giorno, dungeon, notte oppure auto."
         text, _ = capture_console(lambda: game.gestisci_comando_ambiente(DB, adventure, subcmd))
         return True, text
 
@@ -256,9 +637,18 @@ def execute_slash(adventure, party, action):
         text, _ = capture_console(lambda: game.gestisci_comando_modalita(DB, adventure, subcmd))
         return True, text
 
-    if lower.startswith("/riposo"):
-        text, _ = capture_console(lambda: game.gestisci_comando_riposo(DB, eroi, adventure))
-        return True, text
+    if lower == "/riposo" or lower.startswith("/riposo "):
+        tipo = lower[len("/riposo"):].strip()
+        if tipo not in ("breve", "lungo"):
+            return True, "Uso: /riposo breve oppure /riposo lungo (per il party)."
+        if "riposo_5e" in regole_sessione.regole_attive(adventure):
+            if tipo == "breve":
+                return True, 'Con riposo 5e usa /regola riposo breve "Nome PG" <dadi vita>.'
+            return True, "\n".join(applica_riposo_lungo_web(adventure, eroi))
+        text, narrato = capture_console(lambda: game.gestisci_comando_riposo(
+            DB, eroi, adventure, scelta="1" if tipo == "breve" else "2"
+        ))
+        return True, text + ("\n" + narrato if narrato else "")
 
     if lower in ("/scheda pdf", "/schedapdf"):
         text, _ = capture_console(lambda: print(game.esporta_scheda_pdf_a4(eroi[0])))
@@ -288,7 +678,129 @@ def execute_slash(adventure, party, action):
             text = "Effetti sonori attivi." if game.SUONI_ATTIVI else "Effetti sonori disattivati."
         return True, text
 
+    if stripped.startswith("/") and not re.fullmatch(r"/\d*d\d+(?:[+-]\d+)?", lower):
+        return True, "Comando non riconosciuto o non disponibile sul web. Usa /help per i comandi disponibili."
     return False, ""
+
+
+LOOT_MARKER =AMBIENTE_PROMPT = (
+    "\nILLUMINAZIONE: indica l'ambiente effettivo del party alla fine della scena con "
+    "[Ambiente: taverna], [Ambiente: giorno] per esterni illuminati, oppure "
+    "[Ambiente: buio] per dungeon, interni bui o esterni notturni. "
+    "Non indicare un luogo soltanto menzionato o una destinazione non raggiunta.\n"
+)
+
+
+def aggiorna_ambiente_web(adventure, response):
+    state = adventure.setdefault("stato_dungeon", {})
+    light, name, manual = game.rileva_ambiente_e_luce(response, st_attuale=state)
+    state.update(luce_ambientale=light, ambiente_nome=name, ambiente_manuale=manual)
+    if light:
+        adventure["buio_totale"] = False
+
+
+LOOT_MARKER = re.compile(r"\[ESITO DM:\s*(?:TESORO|OGGETTO)\b[^\]\r\n]*\]", re.IGNORECASE)
+LOOT_PROMPT = (
+    "\nTESORI E INVENTARIO: quando un totale di monete d'oro viene realmente raccolto come bottino "
+    "comune in questa risposta, emetti esattamente [ESITO DM: TESORO|totale] con il totale intero "
+    "una sola volta. Il motore lo divide tra i membri vivi del party e assegna il resto al capo "
+    "spedizione; assegna anche 1 PE per MO ricevuta. Non aggiungere il totale a ciascun personaggio. "
+    "Quando un oggetto viene effettivamente assegnato a un personaggio, emetti "
+    "[ESITO DM: OGGETTO|NomeEsatto|descrizione], uno per oggetto o gruppo di oggetti, "
+    "ad esempio [ESITO DM: OGGETTO|Elara|Mantello di Elvenkind] o "
+    "[ESITO DM: OGGETTO|Kael|10 Frecce]. Usa il nome e la quantità precisi. "
+    "Non assegnare oggetti semplicemente scoperti, né duplicare oggetti già posseduti o eventi "
+    "già avvenuti; se il destinatario è incerto chiedi ai giocatori. I marcatori vengono rimossi "
+    "e il motore riporta i risultati registrati. Per correzioni fuori gioco usa i riquadri.\n"
+)
+
+
+def applica_bottino_dm(response, party, adventure, allow_treasure=True):
+    markers = list(LOOT_MARKER.finditer(response))
+    treasure = [item for item in markers if re.match(r"\[ESITO DM:\s*TESORO\b", item.group(), re.IGNORECASE)]
+    objects = [item for item in markers if item not in treasure]
+    response = LOOT_MARKER.sub("", response).strip()
+    report = []
+    if treasure:
+        match = re.fullmatch(r"\[ESITO DM:\s*TESORO\|(\d{1,9})\]", treasure[0].group(), re.IGNORECASE)
+        recipients = [hero for hero in party if not hero.get("deceduto")]
+        if not allow_treasure or len(treasure) != 1 or not match or int(match.group(1)) <= 0 or not recipients:
+            report.append("Tesoro non applicato: indicazione del DM non valida o ambigua; verifica e correggi manualmente.")
+        else:
+            total = int(match.group(1))
+            leader = next((hero for hero in recipients if hero['nome'].casefold() == str(adventure.get('eroe', '')).casefold()), recipients[0])
+            share, remainder = divmod(total, len(recipients))
+            entries = []
+            for hero in recipients:
+                awarded = share + (remainder if hero is leader else 0)
+                hero['mo'] += awarded
+                hero['pe'] += awarded
+                entries.append(f"{hero['nome']}: +{awarded} MO e +{awarded} PE")
+            report.append(f"Tesoro di {total} MO ripartito (resto a {leader['nome']}): " + '; '.join(entries) + '.')
+    seen = set()
+    for marker in objects:
+        match = re.fullmatch(r"\[ESITO DM:\s*OGGETTO\|([^|\]\r\n]{1,60})\|([^|\]\r\n]{1,200})\]", marker.group(), re.IGNORECASE)
+        if not match:
+            report.append("Oggetto non registrato: indicazione del DM non valida; verifica e correggi manualmente.")
+            continue
+        name, item = (part.strip() for part in match.groups())
+        hero = next((hero for hero in party if hero['nome'].casefold() == name.casefold()), None)
+        key = (name.casefold(), item.casefold())
+        if not hero or hero.get('deceduto') or not item or key in seen:
+            report.append(f"Oggetto non registrato per {name}: destinatario o indicazione non valida o duplicata.")
+            continue
+        seen.add(key)
+        if any(existing.strip().casefold() == item.casefold() for existing in hero.get('equip', [])):
+            report.append(f"{name}: {item} è già presente nell'inventario; non duplicato.")
+            continue
+        hero.setdefault('equip', []).append(item)
+        report.append(f"{hero['nome']}: aggiunto {item} all'inventario.")
+    if markers:
+        for hero in party:
+            pattern = rf"(\[\s*{re.escape(hero['nome'])}\s*\|[^\]\r\n]*?\|\s*MO:\s*)\d+(\s*\|\s*PE:\s*)\d+"
+            response = re.sub(pattern, lambda m: f"{m.group(1)}{hero['mo']}{m.group(2)}{hero['pe']}", response, flags=re.IGNORECASE)
+    if report:
+        response += "\n\n[Bottino - risultato del motore]\n" + "\n".join(report)
+    return response
+
+
+def applica_risposta_dm(response, party, adventure, death_saves_enabled, is_rule_resolution=False, allow_rest=True, direct_dm=False):
+    previously_alive = {
+        hero["nome"]: not hero.get("deceduto", False) and hero["pf_attuali"] > 0
+        for hero in party
+    }
+    treasure_present = any(re.match(r"\[ESITO DM:\s*TESORO\b", marker.group(), re.IGNORECASE) for marker in LOOT_MARKER.finditer(response))
+    gold_increase = any(
+        any(int(match.group(1)) > hero['mo'] for match in re.finditer(
+            rf"\[\s*{re.escape(hero['nome'])}\s*\|[^\]\r\n]*?\|\s*MO:\s*(\d+)", response, re.IGNORECASE
+        )) for hero in party
+    )
+    block_gold = treasure_present or (gold_increase and not direct_dm)
+    invalid_pf = []
+    if not is_rule_resolution:
+        for hero in party:
+            match = re.search(rf"\[\s*{re.escape(hero['nome'])}\s*\|\s*PF:\s*(-?\d+)\s*/\s*(\d+)", response, re.IGNORECASE)
+            if match and (int(match.group(2)) <= 0 or int(match.group(1)) > int(match.group(2))):
+                invalid_pf.append(hero['nome'])
+        game.aggiorna_party_da_riquadro(party, response, adventure, aggiorna_mo_pe=not block_gold, solo_nominativi=True, avanzamento_automatico=False)
+    response = game.applica_decisioni_resurrezione_dm(
+        response, party, adventure, leggi_riquadri=not is_rule_resolution
+    )
+    for hero in party:
+        if hero["pf_attuali"] <= 0 and not death_saves_enabled and not hero.get("deceduto"):
+            hero["deceduto"] = True
+            hero["avventura_morte"] = adventure["titolo"]
+        elif previously_alive[hero["nome"]] and hero.get("deceduto"):
+            hero["avventura_morte"] = adventure["titolo"]
+    response = applica_bottino_dm(response, party, adventure, allow_treasure=not is_rule_resolution)
+    if block_gold and not treasure_present:
+        for hero in party:
+            pattern = rf"(\[\s*{re.escape(hero['nome'])}\s*\|[^\]\r\n]*?\|\s*MO:\s*)\d+(\s*\|\s*PE:\s*)\d+"
+            response = re.sub(pattern, lambda m: f"{m.group(1)}{hero['mo']}{m.group(2)}{hero['pe']}", response, flags=re.IGNORECASE)
+        response += "\n\n[Bottino non registrato: il DM non ha specificato il totale da ripartire. Chiedi chiarimenti o usa la modifica del creatore.]"
+    if invalid_pf:
+        response += "\n\n[PF non registrati per " + ", ".join(invalid_pf) + ": il riquadro del DM contiene valori non validi. Chiedi una correzione o usa la matita del creatore.]"
+    return applica_riposo_narrato(response, adventure, party, consentito=allow_rest and not is_rule_resolution)
 
 
 def perform_action(adventure_id, action, user):
@@ -301,6 +813,37 @@ def perform_action(adventure_id, action, user):
             party = get_party(adventure, characters)
         if not AUTH_STORE.is_member(user["id"], adventure_id):
             return 403, {"error": "Unisciti all'avventura prima di inviare azioni."}
+        direct_dm = re.match(r"^/(?:dm|info)(?=\s|$)", action, re.IGNORECASE)
+        if direct_dm:
+            question = action[direct_dm.end():].strip()
+            if not question:
+                return 400, {"error": "Scrivi una domanda dopo /dm o /info."}
+            if "[LANCIO INCANTESIMO AUTORIZZATO DAL MOTORE:" in question.upper():
+                return 400, {"error": "Il testo di autorizzazione al lancio è riservato al motore; usa /lancia."}
+            key = api_key_active()
+            if not key:
+                return 400, {"error": "Chiave Gemini non configurata."}
+            message = f"[Domanda al DM - {user['username']}] {question}"
+            adventure["storia"].append({"role": "user", "parts": [{"text": message}]})
+            with LOCK:
+                DB.aggiungi_messaggio(adventure_id, "user", message)
+            response = game.chiama_gemini(
+                adventure["storia"], key,
+                game.costruisci_system_prompt(party, adventure) + LOOT_PROMPT
+                + "\nDOMANDA FUORI GIOCO: rispondi direttamente al giocatore e gestisci eventuali correzioni richieste. "
+                  "Non attribuire azioni ai personaggi, non far avanzare il tempo, non consumare risorse, "
+                  "non narrare riposi o lanci di incantesimi. Riporta eventuali correzioni nei riquadri del party.\n",
+                desc_attesa="sta rispondendo alla domanda",
+            )
+            death_saves_enabled = "morte_5e" in regole_sessione.regole_attive(adventure)
+            response = applica_risposta_dm(response, party, adventure, death_saves_enabled, allow_rest=False, direct_dm=True)
+            adventure["storia"].append({"role": "model", "parts": [{"text": response}]})
+            with LOCK:
+                for hero in party:
+                    DB.salva_personaggio(hero, permette_zero_pf=death_saves_enabled)
+                DB.aggiungi_messaggio(adventure_id, "model", response)
+                DB.salva_metadati_avventura(adventure)
+            return 200, {"ok": True, "adventure": adventure_view(adventure)}
         party_names = adventure.get("party") or [adventure.get("eroe", "Valen di Corvobianco")]
         character_name = AUTH_STORE.member_character(user["id"], adventure_id)
         owned_names = {name.casefold() for name in AUTH_STORE.character_names(user["id"])}
@@ -311,62 +854,167 @@ def perform_action(adventure_id, action, user):
                 return 409, {"error": "Non è possibile identificare il tuo personaggio in questa avventura. Contatta il proprietario della sessione."}
             AUTH_STORE.set_member_character(user["id"], adventure_id, character_name)
 
-        selected_character = characters.get(character_name)
+        party_actions = parse_party_action_lines(action, party_names)
+        if party_actions == []:
+            return 400, {"error": "Ogni riga deve iniziare con il nome di un personaggio del party, seguito dalla sua azione. Per una domanda diretta usa /dm seguito dal messaggio."}
+        multi_actor_actions = party_actions is not None
+        if multi_actor_actions:
+            for requested_actor, actor_action in party_actions:
+                if requested_actor.casefold() not in owned_names:
+                    return 403, {"error": f"Non puoi agire con il personaggio {requested_actor}: non è associato al tuo account."}
+                if actor_action.startswith("/"):
+                    return 400, {"error": "I comandi con / vanno inviati separatamente; le azioni dei personaggi possono essere inviate insieme."}
+                actor = next((hero for hero in party if hero["nome"].casefold() == requested_actor.casefold()), None)
+                if actor is None or actor.get("deceduto") or actor["pf_attuali"] <= 0:
+                    return 403, {"error": f"{requested_actor} non è cosciente e non può agire."}
+            action = "\n".join(f"[{name}] {actor_action}" for name, actor_action in party_actions)
+        else:
+            actor_override = action_actor_override(action, party_names)
+            if actor_override:
+                requested_actor, action = actor_override
+                if requested_actor.casefold() not in owned_names:
+                    return 403, {"error": f"Non puoi agire con il personaggio {requested_actor}: non è associato al tuo account."}
+                character_name = requested_actor
+        if "[LANCIO INCANTESIMO AUTORIZZATO DAL MOTORE:" in action.upper():
+            return 400, {"error": "Il testo di autorizzazione al lancio è riservato al motore; usa /lancia."}
+
+        selected_character = next(
+            (hero for hero in party if hero["nome"].casefold() == character_name.casefold()),
+            None,
+        )
         if selected_character is None:
             return 403, {"error": "Questo personaggio è nel cimitero e non può più giocare."}
-        if selected_character.get("deceduto") or selected_character["pf_attuali"] <= 0:
+        character_name = selected_character["nome"]
+        death_saves_enabled = "morte_5e" in regole_sessione.regole_attive(adventure)
+        slash_parts = action.strip().lower().split(maxsplit=2)
+        is_rule_command = bool(slash_parts and slash_parts[0] == "/regola")
+        is_rule_resolution = (
+            is_rule_command and len(slash_parts) > 1
+            and slash_parts[1] not in ("help", "aiuto")
+        )
+        is_death_save_action = is_rule_resolution and slash_parts[1] == "morte"
+        if selected_character.get("deceduto") or (
+            selected_character["pf_attuali"] <= 0
+            and not (death_saves_enabled and is_death_save_action)
+        ):
             return 403, {"error": "Questo personaggio è nel cimitero e non può più giocare."}
 
-        with LOCK:
-            slash, slash_output = execute_slash(adventure, party, action)
-        if slash:
-            clean_output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", slash_output)
-            return 200, {"ok": True, "output": clean_output, "slash": True, "adventure": adventure_view(adventure)}
+        key = api_key_active() if is_rule_resolution else None
+        if is_rule_resolution and not key:
+            return 400, {"error": "Chiave Gemini non configurata."}
 
-        key = api_key_active()
+        spell_command, spell_output, authorized_spell_action = resolve_web_spell_cast(
+            action, party, character_name
+        )
+        if spell_command and not authorized_spell_action:
+            return 200, {
+                "ok": True,
+                "output": spell_output,
+                "slash": True,
+                "adventure": adventure_view(adventure),
+            }
+        if not spell_command and is_unverified_spell_cast(action):
+            return 200, {
+                "ok": True,
+                "output": f"Lancio non eseguito: usa {character_name}: /lancia <incantesimo> per verificare preparazione e slot.",
+                "slash": True,
+                "adventure": adventure_view(adventure),
+            }
+        if authorized_spell_action:
+            if key is None:
+                key = api_key_active()
+            if not key:
+                return 400, {"error": "Chiave Gemini non configurata."}
+            with LOCK:
+                DB.salva_personaggio(selected_character, permette_zero_pf=death_saves_enabled)
+            action = authorized_spell_action
+            slash, slash_output = False, ""
+        else:
+            with LOCK:
+                if action.strip().casefold() in ("/livello", "/levelup"):
+                    fresh = safe_characters().get(character_name)
+                    if fresh is None or fresh.get("deceduto") or fresh["pf_attuali"] <= 0:
+                        return 403, {"error": "Il personaggio non è più disponibile per avanzare di livello."}
+                    party[party.index(selected_character)] = fresh
+                    selected_character = fresh
+                slash, slash_output = execute_slash(adventure, party, action, actor_name=character_name)
+                if slash:
+                    heroes_to_save = [selected_character] if action.strip().casefold() in ("/livello", "/levelup") else party
+                    for hero in heroes_to_save:
+                        if not hero.get("deceduto") and hero["pf_attuali"] <= 0 and not death_saves_enabled:
+                            hero["avventura_morte"] = adventure["titolo"]
+                        DB.salva_personaggio(hero, permette_zero_pf=death_saves_enabled)
+                    DB.salva_metadati_avventura(adventure)
+        rule_result = ""
+        if slash and not is_rule_resolution:
+            clean_output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", slash_output)
+            rest_command = action.strip().lower()
+            if rest_command == "/riposo lungo" or (
+                rest_command == "/riposo breve" and "riposo_5e" not in regole_sessione.regole_attive(adventure)
+            ):
+                request_text = f"[{character_name}] {action}"
+                rest_text = "[Riposo completato - risultato del motore]\n" + clean_output.strip()
+                adventure["storia"].extend([
+                    {"role": "user", "parts": [{"text": request_text}]},
+                    {"role": "model", "parts": [{"text": rest_text}]},
+                ])
+                with LOCK:
+                    DB.aggiungi_messaggio(adventure_id, "user", request_text)
+                    DB.aggiungi_messaggio(adventure_id, "model", rest_text)
+            return 200, {"ok": True, "output": clean_output, "slash": True, "adventure": adventure_view(adventure)}
+        if is_rule_resolution:
+            rule_result = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", slash_output).strip()
+
+        if key is None:
+            key = api_key_active()
         if not key:
             return 400, {"error": "Chiave Gemini non configurata."}
 
         st_d = adventure.setdefault("stato_dungeon", {})
-        for warning in game.aggiorna_tempo_e_torce(adventure, party):
-            action += "\n" + warning
-        turn = (len(adventure["storia"]) // 2) + 1
+        turn = game.conta_turni_storia(adventure) + 1
         encounter = game.verifica_incontro_errante(adventure, turn)
         if encounter:
             action += "\n" + encounter
-        if st_d.get("modalita_gioco") == "classica":
-            action += "\n" + "\n".join(game.genera_batteria_dadi(hero["nome"])["testo"] for hero in party)
+        if st_d.get("modalita_gioco") == "classica" and not is_rule_resolution:
+            action += "\n" + "\n".join(
+                batch["testo"] for batch in game.genera_batteria_party(party, adventure)
+            )
+        if rule_result:
+            action += (
+                "\n\n[TIRI REALI - ESITO DETERMINISTICO AUTOREVOLE]\n"
+                f"{rule_result}\n"
+                "Il DM deve applicare questo esito senza ricalcolare o alterare i tiri."
+            )
         if adventure.get("buio_totale"):
             action += "\n[STATO AMBIENTALE: BUIO TOTALE.]"
 
-        action = f"[{character_name}] {action}"
+        if not multi_actor_actions:
+            action = f"[{character_name}] {action}"
         adventure["storia"].append({"role": "user", "parts": [{"text": action}]})
         with LOCK:
             DB.aggiungi_messaggio(adventure_id, "user", action)
             DB.salva_metadati_avventura(adventure)
 
-        pdf_path = adventure.get("modulo_pdf") if adventure.get("modulo_pdf") and not adventure.get("modulo_testo") else None
         response = game.chiama_gemini(
             adventure["storia"], key,
-            game.costruisci_system_prompt(party, adventure),
-            pdf_path=pdf_path,
+            game.costruisci_system_prompt(party, adventure) + REST_PROMPT + LOOT_PROMPT + AMBIENTE_PROMPT,
             desc_attesa="sta valutando la scena",
         )
+        aggiorna_ambiente_web(adventure, response)
+        warnings = game.aggiorna_tempo_e_torce(adventure, party)
+        response = applica_risposta_dm(response, party, adventure, death_saves_enabled, is_rule_resolution)
+        if warnings:
+            response += "\n\n" + "\n".join(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", warning) for warning in warnings)
         adventure["storia"].append({"role": "model", "parts": [{"text": response}]})
-        previously_alive = {
-            hero["nome"]: not hero.get("deceduto", False) and hero["pf_attuali"] > 0
-            for hero in party
-        }
-        game.aggiorna_party_da_riquadro(party, response)
-        for hero in party:
-            if previously_alive[hero["nome"]] and (hero.get("deceduto") or hero["pf_attuali"] <= 0):
-                hero["avventura_morte"] = adventure["titolo"]
         with LOCK:
             for hero in party:
-                DB.salva_personaggio(hero)
+                DB.salva_personaggio(hero, permette_zero_pf=death_saves_enabled)
             DB.aggiungi_messaggio(adventure_id, "model", response)
             DB.salva_metadati_avventura(adventure)
-        return 200, {"ok": True, "adventure": adventure_view(adventure)}
+        result = {"ok": True, "adventure": adventure_view(adventure)}
+        if rule_result:
+            result["rule_result"] = rule_result
+        return 200, result
 
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -455,7 +1103,19 @@ class WebHandler(BaseHTTPRequestHandler):
             if not self.require_admin():
                 return
             try:
-                json_response(self, 200, {"users": AUTH_STORE.list_users(), "api_key": api_key_status()})
+                with LOCK:
+                    rows = DB.conn.execute("""
+                        SELECT a.id, a.titolo,
+                            (SELECT m.timestamp FROM messaggi_storia m
+                             WHERE m.avventura_id = a.id ORDER BY m.id DESC LIMIT 1) AS ultimo_messaggio
+                        FROM avventure a ORDER BY a.id
+                    """).fetchall()
+                    adventures = [
+                        {"id": row["id"], "titolo": row["titolo"],
+                         "ultimo_messaggio": str(row["ultimo_messaggio"]) if row["ultimo_messaggio"] is not None else None}
+                        for row in rows
+                    ]
+                json_response(self, 200, {"users": AUTH_STORE.list_users(), "api_key": api_key_status(), "adventures": adventures})
             except (OSError, ValueError) as exc:
                 json_response(self, 500, {"error": str(exc)})
             return
@@ -467,17 +1127,32 @@ class WebHandler(BaseHTTPRequestHandler):
                 adventures = safe_adventures()
                 characters = safe_characters()
             owned_names = AUTH_STORE.character_names(user["id"])
+            owned_name_keys = {name.casefold() for name in owned_names}
+            online_adventures = AUTH_STORE.online_adventure_ids()
+            visible_character_keys = set(owned_name_keys)
+            for adventure in adventures.values():
+                if adventure["id"] in online_adventures and AUTH_STORE.is_member(user["id"], adventure["id"]):
+                    visible_character_keys.update(
+                        name.casefold() for name in (adventure.get("party") or [adventure.get("eroe", "")])
+                    )
+            visible_characters = [
+                {**character, "owned_by_current_user": name.casefold() in owned_name_keys}
+                for name, character in characters.items()
+                if name.casefold() in visible_character_keys
+            ]
             key = api_key_active()
             adventure_data = []
             for adventure in adventures.values():
+                if adventure["id"] not in online_adventures:
+                    continue
                 view = adventure_view(adventure)
                 view["joined"] = AUTH_STORE.is_member(user["id"], adventure["id"])
                 view["can_delete"] = AUTH_STORE.is_adventure_owner(user["id"], adventure["id"])
                 view["members"] = AUTH_STORE.member_names(adventure["id"])
                 adventure_data.append(view)
             cemetery = []
-            for character in characters.values():
-                if not (character.get("deceduto") or character["pf_attuali"] <= 0):
+            for name, character in characters.items():
+                if name.casefold() not in owned_name_keys or not character.get("deceduto"):
                     continue
                 view = character_view(character)
                 if not view["avventura_morte"]:
@@ -490,16 +1165,28 @@ class WebHandler(BaseHTTPRequestHandler):
             json_response(self, 200, {
                 "user": user,
                 "adventures": adventure_data,
-                "characters": [character_view(v) for v in characters.values()],
-                "owned_characters": [character_view(characters[name]) for name in owned_names if name in characters],
+                "characters": [
+                    {**character_view(character), "owned_by_current_user": character["owned_by_current_user"]}
+                    for character in visible_characters
+                ],
+                "owned_characters": [
+                    character_view(character) for name, character in characters.items()
+                    if name.casefold() in owned_name_keys
+                ],
                 "my_characters": [character_view(characters[name]) for name in owned_names if name in characters and not characters[name].get("deceduto") and characters[name]["pf_attuali"] > 0],
                 "cemetery": cemetery,
                 "classes": [
-                    {"key": k, "nome": v["classe"], "livello_max": v["max_liv"]}
-                    for k, v in game.CLASSI_BASE.items() if k not in CLASSI_RAZZA_BECMI
+                    {
+                        "key": k,
+                        "nome": v["classe"],
+                        "livello_max": v["max_liv"],
+                        "razza": RAZZA_PER_CLASSE_BECMI.get(k, "Umano"),
+                    }
+                    for k, v in game.CLASSI_BASE.items()
                 ],
                 "races": RAZZE_PERSONAGGIO,
                 "modules": game.elenca_moduli_pdf(),
+                "additional_rules": regole_aggiuntive.CatalogoRegoleAggiuntive.per_interfaccia(),
                 "key_set": bool(key),
                 "db": "PostgreSQL remoto" if DATABASE_IS_REMOTE else game.DB_FILE,
             })
@@ -525,6 +1212,15 @@ class WebHandler(BaseHTTPRequestHandler):
                 json_response(self, 200, {"ok": True}, {"Set-Cookie": self.session_cookie()})
                 return
 
+            if path == "/api/presence":
+                if self.require_auth() is None:
+                    return
+                if not AUTH_STORE.update_presence(self.session_token()):
+                    json_response(self, 401, {"error": "Accedi per continuare."})
+                    return
+                json_response(self, 200, {"ok": True})
+                return
+
             if path.startswith("/api/admin/"):
                 if not self.require_admin():
                     return
@@ -541,6 +1237,20 @@ class WebHandler(BaseHTTPRequestHandler):
                         json_response(self, 400, {"error": "Operazione utenti non valida."})
                         return
                     json_response(self, 200, {"ok": True, "users": AUTH_STORE.list_users()})
+                    return
+                if path == "/api/admin/delete-adventure":
+                    adventure_id = str(data.get("adventure_id", "")).strip()
+                    if not adventure_id:
+                        json_response(self, 400, {"error": "Seleziona un'avventura."})
+                        return
+                    with adventure_lock_for(adventure_id):
+                        with LOCK:
+                            if not DB.conn.execute("SELECT 1 FROM avventure WHERE id = ?", (adventure_id,)).fetchone():
+                                json_response(self, 404, {"error": "Avventura non trovata."})
+                                return
+                            DB.elimina_avventura(adventure_id)
+                            AUTH_STORE.remove_adventure(adventure_id)
+                    json_response(self, 200, {"ok": True})
                     return
                 if path == "/api/admin/cleanup-adventures":
                     adventure_ids = list(safe_adventures())
@@ -573,6 +1283,34 @@ class WebHandler(BaseHTTPRequestHandler):
 
             user = self.require_auth()
             if user is None:
+                return
+
+            if path == "/api/export":
+                adventure_id = str(data.get("adventure_id", "")).strip()
+                command = str(data.get("command", ""))
+                export_kind = web_export_kind(command)
+                if not adventure_id or not export_kind:
+                    json_response(self, 400, {"error": "Comando di esportazione non valido."})
+                    return
+                if not AUTH_STORE.is_member(user["id"], adventure_id):
+                    json_response(self, 403, {"error": "Unisciti all'avventura per scaricare i suoi file."})
+                    return
+                with adventure_lock_for(adventure_id):
+                    with LOCK:
+                        adventure = safe_adventures().get(adventure_id)
+                        if not adventure:
+                            json_response(self, 404, {"error": "Avventura non trovata."})
+                            return
+                        party = get_party(adventure, safe_characters())
+                    filename, content_type, content = create_web_export(export_kind, adventure, party)
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(content)))
+                    self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(content)
                 return
 
             if path == "/api/diary":
@@ -616,6 +1354,66 @@ class WebHandler(BaseHTTPRequestHandler):
                             return
                         notes = DB.carica_note_diario(adventure_id)
                 json_response(self, 200, {"ok": True, "notes": notes})
+                return
+
+            if path == "/api/adventure/character-edit":
+                adventure_id = str(data.get("adventure_id", "")).strip()
+                name = str(data.get("character", "")).strip()
+                operation = data.get("operation")
+                if operation not in ("load", "save") or not adventure_id or not name:
+                    json_response(self, 400, {"error": "Richiesta di modifica non valida."})
+                    return
+                if not AUTH_STORE.is_adventure_owner(user["id"], adventure_id):
+                    json_response(self, 403, {"error": "Solo il creatore può modificare i personaggi dell'avventura."})
+                    return
+                with LOCK:
+                    adventures = safe_adventures()
+                    affected_ids = {aid for aid, item in adventures.items() if any(
+                        member.casefold() == name.casefold() for member in (item.get("party") or [item.get("eroe", "")])
+                    )}
+                affected_ids.add(adventure_id)
+                with ExitStack() as locks:
+                    for aid in sorted(affected_ids):
+                        locks.enter_context(adventure_lock_for(aid))
+                    if not AUTH_STORE.is_adventure_owner(user["id"], adventure_id):
+                        json_response(self, 403, {"error": "Solo il creatore può modificare i personaggi dell'avventura."})
+                        return
+                    with LOCK:
+                        adventures = safe_adventures()
+                        adventure = adventures.get(adventure_id)
+                        if not adventure:
+                            json_response(self, 404, {"error": "Avventura non trovata."})
+                            return
+                        names = adventure.get("party") or [adventure.get("eroe", "")]
+                        canonical = next((item for item in names if item.casefold() == name.casefold()), None)
+                        hero = safe_characters().get(canonical) if canonical else None
+                        if hero is None:
+                            json_response(self, 404, {"error": "Personaggio non presente nel party."})
+                            return
+                        current_ids = {aid for aid, item in adventures.items() if any(
+                            member.casefold() == canonical.casefold() for member in (item.get("party") or [item.get("eroe", "")])
+                        )}
+                        if not current_ids.issubset(affected_ids):
+                            json_response(self, 409, {"error": "Il personaggio è stato assegnato a un'altra avventura. Riprova."})
+                            return
+                        current = editable_character_view(hero)
+                        if operation == "save":
+                            if data.get("baseline") != current:
+                                json_response(self, 409, {"error": "La scheda è cambiata nel frattempo. Chiudi e riaprila prima di salvare."})
+                                return
+                            changes = data.get("changes")
+                            updated = validate_character_edit(hero, changes, adventure)
+                            DB.salva_personaggio(updated, permette_zero_pf="morte_5e" in regole_sessione.regole_attive(adventure))
+                            if any(field in changes for field in ("pf_attuali", "deceduto")):
+                                for aid in current_ids:
+                                    related = adventures[aid]
+                                    rules = related.setdefault("stato_dungeon", {}).setdefault("stato_regole_deterministiche", {})
+                                    rules.setdefault("tiri_salvezza_morte", {}).pop(hero["nome"], None)
+                                    DB.salva_metadati_avventura(related)
+                            fields = ", ".join(changes)
+                            DB.aggiungi_messaggio(adventure_id, "model", f"[Correzione del creatore: {hero['nome']} — campi aggiornati: {fields}.]")
+                            current = editable_character_view(updated)
+                json_response(self, 200, {"ok": True, "character": canonical, "values": current})
                 return
 
             if path == "/api/character/delete":
@@ -685,11 +1483,15 @@ class WebHandler(BaseHTTPRequestHandler):
                 race = str(data.get("razza", "Umano"))
                 alignment = str(data.get("allineamento", "Legale"))
                 level = int(data.get("livello", 1))
-                if class_key not in game.CLASSI_BASE or class_key in CLASSI_RAZZA_BECMI:
+                if class_key not in game.CLASSI_BASE:
                     json_response(self, 400, {"error": "Seleziona una classe valida."})
                     return
                 if race not in RAZZE_PERSONAGGIO:
                     json_response(self, 400, {"error": "Seleziona una razza valida."})
+                    return
+                razza_classe = RAZZA_PER_CLASSE_BECMI.get(class_key, "Umano")
+                if race != razza_classe:
+                    json_response(self, 400, {"error": f"La classe {game.CLASSI_BASE[class_key]['classe']} richiede la razza {razza_classe}."})
                     return
                 base = game.CLASSI_BASE[class_key]
                 if not name:
@@ -743,6 +1545,9 @@ class WebHandler(BaseHTTPRequestHandler):
                     if AUTH_STORE.is_member(user["id"], adventure_id):
                         json_response(self, 409, {"error": "Sei già parte di questa avventura."})
                         return
+                    if not AUTH_STORE.is_adventure_owner_online(adventure_id):
+                        json_response(self, 409, {"error": "Il creatore dell'avventura non è online. Riprova quando sarà collegato."})
+                        return
                     if not AUTH_STORE.owns_character(user["id"], character_name):
                         json_response(self, 403, {"error": "Puoi unirti solo con un tuo personaggio."})
                         return
@@ -767,6 +1572,9 @@ class WebHandler(BaseHTTPRequestHandler):
 
             if path == "/api/adventure":
                 title = str(data.get("titolo", "")).strip()
+                selected_rules = regole_aggiuntive.CatalogoRegoleAggiuntive.normalizza_selezione(
+                    data.get("regole_aggiuntive", [])
+                )
                 party_names = data.get("party") or []
                 party_names = [str(name).strip() for name in party_names if str(name).strip()]
                 if not party_names:
@@ -819,27 +1627,33 @@ class WebHandler(BaseHTTPRequestHandler):
                     "modulo_testo": module_text,
                     "stato_dungeon": {
                         "modalita_gioco": data.get("modalita", "interattiva"),
+                        "regole_aggiuntive": selected_rules,
                         "torcia_turni": 6,
                         "torcia_attiva": True,
                         "frequenza_incontri": "raro",
                     },
                 }
+                with LOCK:
+                    party = get_party(adventure, characters)
                 prompt = f"Gruppo di avventurieri: {', '.join(party_names)}. {scenario_prompt}"
                 mode = adventure["stato_dungeon"]["modalita_gioco"]
                 if mode == "classica":
-                    prompt += "\n" + "\n".join(game.genera_batteria_dadi(name)["testo"] for name in party_names)
+                    prompt += "\n" + "\n".join(
+                        batch["testo"] for batch in game.genera_batteria_party(party, adventure)
+                    )
                 adventure["storia"] = [{"role": "user", "parts": [{"text": prompt}]}]
-                with LOCK:
-                    party = get_party(adventure, characters)
-                pdf_path = module_pdf if module_pdf and not module_text and os.path.isfile(module_pdf) else None
                 response = game.chiama_gemini(
                     adventure["storia"], key,
-                    game.costruisci_system_prompt(party, adventure),
-                    pdf_path=pdf_path,
+                    game.costruisci_system_prompt(party, adventure) + LOOT_PROMPT + AMBIENTE_PROMPT,
                     desc_attesa="sta generando la scena iniziale",
                 )
+                aggiorna_ambiente_web(adventure, response)
+                death_saves_enabled = "morte_5e" in regole_sessione.regole_attive(adventure)
+                response = applica_risposta_dm(response, party, adventure, death_saves_enabled, allow_rest=False)
                 adventure["storia"].append({"role": "model", "parts": [{"text": response}]})
                 with LOCK:
+                    for hero in party:
+                        DB.salva_personaggio(hero, permette_zero_pf=death_saves_enabled)
                     DB.salva_metadati_avventura(adventure)
                     DB.aggiungi_messaggio(adventure_id, "user", prompt)
                     DB.aggiungi_messaggio(adventure_id, "model", response)
@@ -891,13 +1705,13 @@ PAGE = r"""<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#9c1c20">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-title" content="D&amp;D Scatola Rossa">
+  <meta name="apple-mobile-web-app-title" content="Avventure Fantasy">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <link rel="icon" type="image/png" sizes="32x32" href="/imgs/favicon-32.png">
-  <link rel="icon" type="image/svg+xml" href="/imgs/app-icon.svg">
-  <link rel="apple-touch-icon" sizes="180x180" href="/imgs/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/imgs/favicon-32.png?v=3">
+  <link rel="icon" type="image/svg+xml" href="/imgs/app-icon.svg?v=3">
+  <link rel="apple-touch-icon" sizes="180x180" href="/imgs/apple-touch-icon.png?v=3">
   <link rel="manifest" href="/app.webmanifest">
-  <title>D&D - Scatola Rossa</title>
+  <title>Avventure Fantasy</title>
   <style>
     :root {
       color-scheme:light;
@@ -938,7 +1752,7 @@ PAGE = r"""<!doctype html>
     * { box-sizing:border-box; }
     body { margin:0; background:var(--app-bg); color:var(--ink); font-family:Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; transition:background-color .2s ease,color .2s ease; }
     #gameView { display:flex; flex-direction:column; width:100%; height:100vh; height:100dvh; min-height:0; overflow:hidden; }
-    #gameView[hidden], #loginView[hidden], #adminView[hidden], #cemeteryView[hidden] { display:none; }
+    #gameView[hidden], #loginView[hidden], #adminView[hidden], #cemeteryView[hidden], #rulesView[hidden] { display:none; }
     .login-view { min-height:100vh; display:grid; place-items:center; padding:20px; background:radial-gradient(ellipse at top,var(--red),var(--app-bg) 70%); }
     .login-card { width:min(440px,100%); padding:32px; background:var(--paper); border:1px solid var(--gold); border-radius:18px; box-shadow:0 24px 64px #0005; }
     .login-card h1 { margin:0 0 8px; color:var(--red); text-align:center; letter-spacing:-.04em; }
@@ -948,7 +1762,9 @@ PAGE = r"""<!doctype html>
     #loginMessage { min-height:20px; color:var(--red); }
     header { min-height:64px; display:flex; align-items:center; justify-content:space-between; gap:16px; padding:8px 20px;
       background:linear-gradient(110deg,var(--header-start),var(--red)); color:var(--header-text); border-bottom:1px solid var(--gold); box-shadow:0 4px 16px #0002; }
+    .app-title { display:flex; align-items:baseline; gap:8px; min-width:0; }
     header h1 { margin:0; font-size:20px; letter-spacing:-.03em; }
+    .app-version { flex:0 0 auto; color:var(--status); font-size:12px; font-weight:600; }
     header .status { font-size:13px; color:var(--status); }
     .header-actions { display:flex; align-items:center; gap:12px; }
     .palette-control { display:flex; align-items:center; gap:8px; }
@@ -957,16 +1773,12 @@ PAGE = r"""<!doctype html>
     .login-palette-control { justify-content:center; margin-top:22px; }
     .login-palette-control label { color:var(--label); font-size:13px; }
     .login-palette-control select { border-color:var(--panel-border); }
-    #busyIndicator[hidden] { display:none; }
-    .busy-indicator { display:inline-flex; align-items:center; font-size:21px; line-height:1; }
-    .busy-indicator[aria-hidden="false"] { animation: hourglass-turn 1.2s ease-in-out infinite; }
-    @keyframes hourglass-turn { 50% { transform:rotate(180deg); } }
     #databaseSavingIndicator[hidden] { display:none; }
-    .database-saving-indicator { position:fixed; z-index:40; left:18px; bottom:18px; display:grid; place-items:center; width:44px; height:44px; padding:8px; color:var(--red); background:var(--paper); border:2px solid var(--gold); border-radius:14px; box-shadow:var(--card-shadow); }
+    .database-saving-indicator { display:inline-flex; flex:0 0 auto; align-items:center; justify-content:center; width:24px; height:24px; color:var(--status); }
     .database-saving-indicator[aria-hidden="false"] { animation: database-saving-pulse 1s ease-in-out infinite alternate; }
-    .database-saving-indicator svg { width:24px; height:24px; }
+    .database-saving-indicator svg { width:22px; height:22px; }
     @keyframes database-saving-pulse { to { transform:scale(1.12); } }
-    @media (prefers-reduced-motion: reduce) { .busy-indicator[aria-hidden="false"], .database-saving-indicator[aria-hidden="false"] { animation:none; } }
+    @media (prefers-reduced-motion: reduce) { .database-saving-indicator[aria-hidden="false"] { animation:none; } }
     main { flex:1; min-height:0; height:auto; display:grid; grid-template-columns:292px minmax(0, 1fr); }
     aside, section { min-height:0; }
     aside { background:var(--paper); border-right:1px solid var(--line); overflow:auto; padding:16px; }
@@ -974,6 +1786,13 @@ PAGE = r"""<!doctype html>
     #sidebarBackdrop { display:none; }
     .panel { background:var(--panel); border:1px solid var(--panel-border); border-radius:14px; padding:14px; margin-bottom:14px; box-shadow:var(--card-shadow); }
     .panel h2 { margin:0 0 12px; color:var(--red); font-size:15px; border-bottom:1px solid var(--panel-heading-border); padding-bottom:8px; letter-spacing:.01em; }
+    .panel-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; border-bottom:1px solid var(--panel-heading-border); margin-bottom:12px; padding-bottom:8px; }
+    .panel-heading h2 { border:0; margin:0; padding:0; }
+    #editPartyBtn { width:32px; height:32px; padding:5px; }
+    #editPartyBtn[hidden] { display:none; }
+    #editPartyBtn svg { width:19px; height:19px; }
+    #editPartyDialog { width:min(600px,94vw); max-height:90vh; overflow:auto; }
+    #editPartyDialog textarea { min-height:70px; resize:vertical; }
     button, select, input, textarea { font:inherit; }
     button { border:1px solid var(--button-border); background:var(--button-bg); color:var(--button-text); border-radius:9px; padding:9px 13px; cursor:pointer; font-weight:600; transition:transform .15s ease,filter .15s ease,box-shadow .15s ease; }
     button:hover:not(:disabled) { filter:brightness(1.06); transform:translateY(-1px); box-shadow:0 4px 12px #0002; }
@@ -1007,9 +1826,12 @@ PAGE = r"""<!doctype html>
     #output { min-height:30px; padding:8px 12px 0; color:var(--red); font-size:13px; }
     .hero { border-bottom:1px dashed var(--line); padding:9px 0; }
     .hero strong { color:var(--red); }
+    .hero.other-player strong { color:#000; }
     .party-hero-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
-    .inventory-button { position:relative; z-index:32; display:grid; place-items:center; width:32px; height:30px; padding:3px; background:var(--red); border-color:#6f1115; }
-    .inventory-button svg { display:block; width:21px; height:21px; }
+    .level-up-button { padding:0 6px; margin-left:5px; font-size:20px; font-weight:bold; line-height:1.2; color:#7a4a00; background:#ffe5a0; border:1px solid #986000; }
+    .hero-actions { display:flex; align-items:center; gap:5px; }
+    .inventory-button, .magic-button { position:relative; z-index:32; display:grid; place-items:center; width:32px; height:30px; padding:3px; background:var(--red); border-color:#6f1115; }
+    .inventory-button svg, .magic-button svg { display:block; width:21px; height:21px; }
     .party-title { color:var(--red); font-weight:bold; margin-bottom:6px; }
     .command-help-list { list-style:none; margin:0; padding:0; }
     .command-help-list li { display:block; padding:8px 0; border-bottom:1px dashed #d5cba8; font-size:12px; }
@@ -1025,7 +1847,16 @@ PAGE = r"""<!doctype html>
     .muted { color:var(--muted); font-size:12px; }
     .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
     #adminView main.admin-main { height:auto; min-height:calc(100vh - 64px); display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); align-content:start; gap:16px; padding:20px; }
-    #cemeteryView main.cemetery-main { flex:none; height:calc(100vh - 64px); height:calc(100dvh - 64px); display:block; overflow:auto; padding:clamp(16px,4vw,36px); }
+    #cemeteryView main.cemetery-main, #rulesView main.rules-main { flex:none; height:calc(100vh - 64px); height:calc(100dvh - 64px); display:block; overflow:auto; padding:clamp(16px,4vw,36px); }
+    .rules-content { max-width:1100px; margin:0 auto; }
+    .rules-lead { margin:0 0 16px; padding:16px; color:var(--label); background:var(--panel); border:1px solid var(--panel-border); border-left:4px solid var(--gold); border-radius:12px; line-height:1.6; }
+    .rules-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); align-items:start; gap:14px; }
+    .rules-card { margin:0; line-height:1.55; }
+    .rules-card h2 { margin:0 0 10px; color:var(--red); font-size:17px; }
+    .rules-card ul { margin:0; padding-left:20px; }
+    .rules-card li + li { margin-top:7px; }
+    .rules-card a { color:var(--red); font-weight:600; }
+    .rules-card .muted { line-height:1.5; }
     .cemetery-heading { max-width:1100px; margin:0 auto 18px; }
     .cemetery-heading h2 { margin:0 0 6px; color:var(--red); }
     .cemetery-grid { max-width:1100px; margin:0 auto; display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:14px; }
@@ -1036,6 +1867,12 @@ PAGE = r"""<!doctype html>
     .admin-user-row strong { min-width:120px; }
     .admin-user-row input { min-width:100px; }
     .admin-key-status { margin-top:10px; color:var(--label); }
+    .rules-options { margin:12px 0 0; padding:12px; border:1px solid var(--panel-border); border-radius:10px; }
+    .rules-options legend { padding:0 6px; color:var(--red); font-weight:700; }
+    .rules-option { display:flex; align-items:flex-start; gap:9px; margin:10px 0; color:var(--ink); }
+    .rules-option input { flex:0 0 auto; width:18px; height:18px; margin:2px 0 0; accent-color:var(--red); }
+    .rules-option span { line-height:1.45; }
+    .rules-option strong { display:block; }
     dialog { color:var(--ink); background:var(--paper); border:1px solid var(--panel-border); border-radius:16px; box-shadow:0 24px 64px #0005; }
     dialog::backdrop { background:#11182099; backdrop-filter:blur(3px); }
     dialog h2 { color:var(--red); }
@@ -1054,7 +1891,9 @@ PAGE = r"""<!doctype html>
     }
     @media (max-width:700px) {
       header { justify-content:space-between; gap:8px; padding:8px 12px; }
+      .app-title { flex:1; }
       header h1 { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:16px; }
+      .app-version { font-size:10px; }
       header .status, .palette-control label { display:none; }
       .header-actions { flex:0 0 auto; gap:6px; }
       .header-actions button { min-width:0; padding:7px 9px; }
@@ -1062,7 +1901,7 @@ PAGE = r"""<!doctype html>
       #sidebarToggle { display:inline-flex; align-items:center; justify-content:center; min-width:40px; }
       main { display:flex; flex-direction:column; height:auto; }
       #adminView main.admin-main { display:block; height:auto; }
-      #cemeteryView main.cemetery-main { height:calc(100vh - 64px); height:calc(100dvh - 64px); }
+      #cemeteryView main.cemetery-main, #rulesView main.rules-main { height:calc(100vh - 64px); height:calc(100dvh - 64px); }
       #sidebar {
         position:fixed; z-index:20; top:64px; bottom:0; left:0;
         width:min(86vw, 320px); border-right:1px solid var(--line);
@@ -1088,7 +1927,7 @@ PAGE = r"""<!doctype html>
 <body>
 <section id="loginView" class="login-view">
   <form id="loginForm" class="login-card">
-    <h1>D&amp;D - Scatola Rossa</h1>
+    <h1>Avventure Fantasy</h1>
     <p>Accedi con le credenziali fornite dall'amministratore per continuare l'avventura o unirti a una sessione.</p>
     <label for="loginUsername">Nome utente</label>
     <input id="loginUsername" name="username" autocomplete="username" minlength="3" maxlength="32" required>
@@ -1096,21 +1935,21 @@ PAGE = r"""<!doctype html>
     <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
     <p id="loginMessage" role="alert"></p>
     <div class="login-actions"><button id="loginSubmit" type="submit">Accedi</button></div>
-    <div class="palette-control login-palette-control"><label for="loginPalette">Aspetto</label><select class="palette-select" id="loginPalette" aria-label="Scegli la palette colori"><option value="red">Scatola Rossa</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div>
+    <div class="palette-control login-palette-control"><label for="loginPalette">Aspetto</label><select class="palette-select" id="loginPalette" aria-label="Scegli la palette colori"><option value="red">Rosso</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div>
   </form>
 </section>
 <div id="gameView" hidden>
 <header>
   <button id="sidebarToggle" type="button" aria-label="Apri il menu" aria-expanded="false">☰</button>
-  <h1>D&amp;D - Scatola Rossa</h1>
-  <div class="header-actions"><span id="busyIndicator" class="busy-indicator" role="status" aria-label="Elaborazione in corso" aria-hidden="true" title="Elaborazione in corso" hidden>⌛</span><div class="status" id="status">Caricamento...</div><span id="currentUser" class="status"></span><div class="palette-control"><label for="gamePalette">Palette</label><select class="palette-select" id="gamePalette" aria-label="Scegli la palette colori"><option value="red">Scatola Rossa</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div><button id="adminBtn" class="secondary" type="button" hidden>Amministrazione</button><button id="logoutBtn" class="secondary" type="button">Esci</button></div>
+  <div class="app-title"><h1>Avventure Fantasy</h1><span id="appVersion" class="app-version" aria-label="Versione applicazione"></span></div>
+  <div class="header-actions"><span id="databaseSavingIndicator" class="database-saving-indicator" role="status" aria-label="Caricamento o salvataggio dei dati sul database in corso" aria-live="polite" aria-hidden="true" title="Caricamento o salvataggio dei dati sul database in corso" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></span><div class="status" id="status">Caricamento...</div><span id="currentUser" class="status"></span><div class="palette-control"><label for="gamePalette">Palette</label><select class="palette-select" id="gamePalette" aria-label="Scegli la palette colori"><option value="red">Rosso</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div><button id="adminBtn" class="secondary" type="button" hidden>Amministrazione</button><button id="rulesBtn" class="secondary" type="button" aria-label="Consulta le regole applicate" title="Regole applicate">?</button><button id="logoutBtn" class="secondary" type="button">Esci</button></div>
 </header>
 <div id="sidebarBackdrop"></div>
 <div id="inventoryBackdrop"></div>
 <main>
   <aside id="sidebar">
     <div class="panel">
-      <h2>Partita</h2>
+      <div class="panel-heading"><h2>Partita</h2><button id="editPartyBtn" class="secondary" type="button" title="Modifica personaggi del party" aria-label="Modifica personaggi del party" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l4-.8L20 7a2.1 2.1 0 0 0-3-3L5 16zM14.5 6.5l3 3"/></svg></button></div>
       <div id="partyAdventureTitle" class="party-title">Nessuna avventura selezionata</div>
       <button id="diaryBtn" class="secondary" type="button" style="width:100%;margin:0 0 8px" disabled>Gestisci diario</button>
       <div id="party"></div>
@@ -1121,7 +1960,7 @@ PAGE = r"""<!doctype html>
       <button class="secondary" style="width:100%;margin-top:8px" id="newBtn">Nuova avventura</button>
     </div>
     <div class="panel">
-      <h2>Personaggi</h2>
+      <h2>I miei personaggi</h2>
       <div id="characterList"></div>
       <button class="secondary" style="width:100%;margin-top:8px" id="newCharBtn">Nuovo personaggio</button>
     </div>
@@ -1137,7 +1976,7 @@ PAGE = r"""<!doctype html>
     <div id="output"></div>
     <div class="composer">
       <div class="composer-row">
-        <textarea id="action" placeholder="Descrivi l'azione oppure usa un comando, ad esempio /inventario"></textarea>
+        <textarea id="action" placeholder="Descrivi l'azione (es. Elara: esamino la porta). Per più personaggi, una riga per ciascuno; i comandi / si inviano separatamente."></textarea>
         <button id="commandsBtn" class="secondary" type="button" aria-label="Mostra i comandi disponibili">Comandi</button>
         <button id="sendBtn">Invia</button>
       </div>
@@ -1157,14 +1996,26 @@ PAGE = r"""<!doctype html>
   <form method="dialog" style="min-width:min(420px,90vw)">
     <h2>Nuovo personaggio</h2>
     <label>Nome</label><input id="charName" required>
-    <label>Classe</label><select id="charClass"></select>
     <label>Razza</label><select id="charRace"></select>
+    <label>Classe</label><select id="charClass"></select>
+    <p class="muted">Elfo, Nano e Halfling sono classi legate alla rispettiva razza; per Umani sono disponibili le altre classi.</p>
     <label>Allineamento</label><select id="charAlignment"><option>Legale</option><option>Neutrale</option><option>Caotico</option></select>
     <label>Livello</label><input id="charLevel" type="number" min="1" value="1">
     <div style="display:flex;gap:8px;margin-top:14px">
       <button value="cancel" class="secondary">Annulla</button>
       <button value="ok" id="createChar">Crea</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="editPartyDialog" aria-labelledby="editPartyTitle">
+  <form id="editPartyForm">
+    <h2 id="editPartyTitle">Modifica personaggi del party</h2>
+    <p class="muted">Solo il creatore può correggere i personaggi del party. Le modifiche sono condivise e valgono anche nelle altre avventure in cui sono presenti.</p>
+    <label for="editPartyCharacter">Personaggio</label><select id="editPartyCharacter" required></select>
+    <div id="editPartyFields"></div>
+    <p id="editPartyError" role="alert"></p>
+    <div style="display:flex;gap:8px;margin-top:14px"><button id="editPartyCancel" type="button" class="secondary">Chiudi</button><button id="editPartySave" type="submit" disabled>Salva correzioni</button></div>
   </form>
 </dialog>
 
@@ -1175,6 +2026,11 @@ PAGE = r"""<!doctype html>
     <label>Personaggi</label><select id="advParty" multiple size="5"></select>
     <label>Modulo PDF</label><select id="advModule"><option value="">Scenario predefinito</option></select>
     <label>Modalita</label><select id="advMode"><option value="interattiva">Interattiva - dadi reali</option><option value="classica">Classica - autodadi</option></select>
+    <fieldset id="additionalRules" class="rules-options">
+      <legend>Regole aggiuntive opzionali</legend>
+      <div id="additionalRulesOptions" aria-describedby="additionalRulesNote"></div>
+      <p id="additionalRulesNote" class="muted">Le opzioni indicano quali calcoli deterministici sono disponibili via /regola e quali effetti restano al DM AI; non costituiscono un'implementazione completa dei regolamenti. Sono adattamenti di meccaniche, non riproduzioni di testi, tabelle, illustrazioni, loghi o altri elementi proprietari. Per i riferimenti SRD e l'attribuzione CC BY 4.0 consulta la pagina Regole applicate.</p>
+    </fieldset>
     <div style="display:flex;gap:8px;margin-top:14px">
       <button value="cancel" class="secondary">Annulla</button>
       <button value="ok" id="createAdv">Inizia</button>
@@ -1228,8 +2084,9 @@ PAGE = r"""<!doctype html>
     </section>
     <section class="panel">
       <h2>Manutenzione avventure</h2>
-      <p class="muted">Elimina tutte le avventure dal database, comprese quelle iniziali o prive di proprietario.</p>
-      <button id="cleanupAdventuresBtn" class="danger" type="button">Pulisci tutte le avventure</button>
+      <p class="muted">Gestisci tutte le avventure, anche quelle iniziali, senza proprietario o con creatore offline. Le date sono quelle registrate dal database.</p>
+      <div id="adminAdventures" aria-label="Avventure da gestire"></div>
+      <button id="cleanupAdventuresBtn" class="danger" type="button" style="margin-top:12px">Pulisci tutte le avventure</button>
       <p id="cleanupAdventuresMessage" class="admin-key-status" role="status"></p>
     </section>
     <section class="panel">
@@ -1246,22 +2103,165 @@ PAGE = r"""<!doctype html>
 <section id="cemeteryView" hidden>
   <header>
     <h1>Cimitero degli Eroi</h1>
-    <div class="header-actions"><div class="palette-control"><label for="cemeteryPalette">Palette</label><select class="palette-select" id="cemeteryPalette" aria-label="Scegli la palette colori"><option value="red">Scatola Rossa</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div><button id="cemeteryBack" class="secondary" type="button">Torna all'avventura</button><button id="cemeteryLogoutBtn" class="secondary" type="button">Esci</button></div>
+    <div class="header-actions"><div class="palette-control"><label for="cemeteryPalette">Palette</label><select class="palette-select" id="cemeteryPalette" aria-label="Scegli la palette colori"><option value="red">Rosso</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div><button id="cemeteryBack" class="secondary" type="button">Torna all'avventura</button><button id="cemeteryLogoutBtn" class="secondary" type="button">Esci</button></div>
   </header>
   <main class="cemetery-main">
     <div class="cemetery-heading"><h2>Caduti in avventura</h2><p class="muted">I personaggi nel cimitero non possono essere scelti per nuove sessioni.</p></div>
     <div id="cemeteryList" class="cemetery-grid"></div>
   </main>
 </section>
-<span id="databaseSavingIndicator" class="database-saving-indicator" role="status" aria-label="Caricamento o salvataggio dei dati sul database in corso" aria-live="polite" aria-hidden="true" title="Caricamento o salvataggio dei dati sul database in corso" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></span>
-
+<section id="rulesView" aria-labelledby="rulesTitle" hidden>
+  <header>
+    <h1 id="rulesTitle" tabindex="-1">Regole applicate</h1>
+    <div class="header-actions"><div class="palette-control"><label for="rulesPalette">Palette</label><select class="palette-select" id="rulesPalette" aria-label="Scegli la palette colori"><option value="red">Rosso</option><option value="forest">Foresta</option><option value="arcane">Arcano</option><option value="midnight">Notte</option></select></div><button id="rulesBack" class="secondary" type="button">Torna al gioco</button><button id="rulesLogoutBtn" class="secondary" type="button">Esci</button></div>
+  </header>
+  <main class="rules-main">
+    <div class="rules-content">
+      <p class="rules-lead">Questa guida riassume le funzionalità web, le regole e le automazioni del gioco. È un gioco di ruolo fantasy con meccaniche BECMI e opzioni ispirate allo SRD 5.2.1; non è affiliato né approvato dai titolari delle fonti. Le procedure sono adattamenti, non trascrizioni, e molte decisioni narrative sono affidate al Dungeon Master AI.</p>
+      <h2>Sommario delle funzionalità</h2>
+      <div class="rules-grid">
+        <article class="panel rules-card">
+          <h2>Accesso e aspetto</h2>
+          <ul>
+            <li>Accedi con un account creato dall'amministratore; la sessione resta disponibile nel browser fino alla scadenza o all'uscita.</li>
+            <li>Scegli la palette Rosso, Foresta, Arcano o Notte dal login o dall'intestazione: la scelta viene conservata nel browser.</li>
+            <li>Su dispositivi mobili il pannello laterale è richiudibile. L'icona del database segnala le operazioni di caricamento o salvataggio in corso.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Personaggi e avventure</h2>
+          <ul>
+            <li>Crea i tuoi personaggi e consulta il loro riepilogo. Puoi eliminarli; l'ultimo personaggio di un'avventura non può essere eliminato finché esiste l'avventura.</li>
+            <li>Crea un'avventura scegliendo party, modalità di gioco, eventuale modulo PDF e regole opzionali. Il creatore può eliminarla.</li>
+            <li>Unisciti con un tuo personaggio a un'avventura esistente: sono visibili e accessibili per il join solo quelle il cui creatore è online.</li>
+            <li>Nel pannello Partita il creatore può usare la matita per correggere i personaggi del party, compresi PF, stato di morte, caratteristiche, inventario, incantesimi e slot. La scheda è condivisa anche con le altre avventure del personaggio.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Giocare insieme e consultare la cronaca</h2>
+          <ul>
+            <li>Invia le azioni al Dungeon Master AI; per controllare più personaggi propri scrivi una riga per ciascuno, ad esempio <code>Elara: esamino la porta</code>.</li>
+            <li>La cronaca è condivisa e si aggiorna automaticamente per i partecipanti; quando è lunga viene suddivisa in pagine.</li>
+            <li>Nella modalità interattiva il DM chiede i tiri dei giocatori; l'icona del dado apre il simulatore online in un popup. Nella modalità classica i tiri vengono gestiti automaticamente.</li>
+            <li>Il diario dell'avventura permette di aggiungere, consultare ed eliminare annotazioni condivise con il gruppo.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Comandi, inventario e magia</h2>
+          <ul>
+            <li>Il pulsante Comandi apre l'elenco dei comandi web e inserisce quello scelto nella casella di testo. Invia un comando per volta: i risultati si aprono nel pannello inferiore.</li>
+            <li>Per una domanda o una correzione fuori gioco usa <code>/dm</code> o <code>/info</code> seguito dal messaggio, anche su più righe. La risposta è condivisa nella cronaca e non viene consumato un turno.</li>
+            <li>Usa lo zaino o <code>/inventario</code> per consultare l'equipaggiamento; <code>/magia</code> mostra slot, incantesimi preparati e appresi. <code>Nome: /memorizza &lt;incantesimo&gt;</code> prepara o sostituisce l'unico incantesimo preparato dello stesso cerchio; se ce ne sono diversi usa <code>Nome: /memorizza &lt;nuovo&gt; | &lt;preparato&gt;</code>. Gli slot usati richiedono un riposo. Il creatore gestisce gli incantesimi appresi nell'editor del party.</li>
+            <li>Il bottino comune in oro viene diviso dal motore tra i membri vivi del party; il resto va al capo spedizione (il primo eroe dell'avventura, se vivo) e ogni MO assegnata conferisce un PE. Gli oggetti vengono registrati solo quando il DM ne indica il destinatario. Controlla il risultato nella cronaca; se manca, chiedi chiarimenti o usa la matita del creatore.</li>
+            <li><code>/lancia &lt;incantesimo&gt;</code> verifica preparazione e slot prima del lancio. <code>/riposo lungo</code> applica una notte al party; <code>/riposo breve</code> gestisce la pausa BECMI. Con riposo 5e usa <code>/regola riposo breve "Nome PG" &lt;dadi vita&gt;</code>.</li>
+            <li>Il DM può segnalare un riposo completato; controlla che il risultato del motore compaia nella cronaca. Se manca, usa il comando esplicito. I riposi non vengono applicati retroattivamente.</li>
+            <li><code>/torcia</code>, <code>/ambiente</code>, <code>/incontri</code> e <code>/modalita</code> gestiscono illuminazione, esplorazione e modalità; <code>/regola</code> mostra i comandi deterministici disponibili.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Morte, esportazioni e dati</h2>
+          <ul>
+            <li>Il Cimitero degli Eroi mostra i personaggi deceduti e l'avventura in cui sono caduti; non possono agire o partecipare a nuove sessioni. Con la regola opzionale dei tiri contro morte, 0 PF non indica automaticamente un decesso.</li>
+            <li>Il DM può decidere un ritorno in vita: il motore lo registra quando riceve un esito strutturato valido. Una correzione manuale è disponibile al creatore tramite la matita.</li>
+            <li>Scarica schede e mappe PDF, manuale dei comandi e cronaca; le schede di più personaggi vengono scaricate in un archivio ZIP.</li>
+            <li>Personaggi, avventure e cronaca sono salvati nel database configurato; il loro contenuto è condiviso secondo l'accesso all'avventura.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Amministrazione</h2>
+          <ul>
+            <li>La pagina Amministrazione è riservata all'amministratore: consente di gestire account e password e configurare la chiave API Gemini.</li>
+            <li>La manutenzione mostra tutte le avventure, anche quelle non visibili ai giocatori, e la data dell'ultimo messaggio; permette di eliminarle singolarmente o tutte insieme previa conferma.</li>
+          </ul>
+        </article>
+      </div>
+      <h2>Regole e automazioni nel dettaglio</h2>
+      <div class="rules-grid">
+        <article class="panel rules-card">
+          <h2>Ambientazione delle regole e personaggi</h2>
+          <ul>
+            <li>Struttura a fasce BECMI: Basic (livelli 1–3), Expert (4–14), Companion (15–25), Master (26+) e Immortal per i personaggi immortali.</li>
+            <li>Nove classi selezionabili: Guerriero, Chierico, Mago, Ladro, Nano, Elfo, Halfling, Druido e Paladino. Elfo, Nano e Halfling sono vincolati alla razza omonima; le altre classi sono offerte per Umani. Druido e Paladino sono estensioni del progetto.</li>
+            <li>Sei caratteristiche (Forza, Intelligenza, Saggezza, Destrezza, Costituzione, Carisma), con modificatori da −3 a +3. Creazione con valori predefiniti per classe oppure sei tiri separati di 3d6.</li>
+            <li>Punti ferita iniziali basati sul dado vita e sulla Costituzione; oro iniziale fisso per classe o 3d6 × 10 nella creazione casuale. Equipaggiamento iniziale definito per classe e allineamento Legale, Neutrale o Caotico.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Combattimento, crescita e scheda</h2>
+          <ul>
+            <li>Classe Armatura discendente e THAC0 calcolato per classe/livello; il codice pre-calcola risultati d'attacco di riferimento contro CA 9, 5, 2, 0 e −5.</li>
+            <li>Cinque categorie di Tiri Salvezza: Morte/Veleno, Bacchette, Paralisi, Soffio e Incantesimi, con valori dipendenti da classe e livello.</li>
+            <li>Punti Esperienza e soglie di avanzamento per classe; il codice attribuisce 1 PE per ogni MO recuperata come istruzione al DM. Il dado vita cresce fino al 9° livello, poi si applica un incremento fisso per classe.</li>
+            <li>Le soglie di livello massimo cambiano per classe; il codice gestisce anche fasce e ranghi Immortali. Senza i tiri contro morte, i personaggi a 0 PF sono considerati deceduti; con l'opzione attiva si usano i comandi deterministici per morte, danni a 0 PF e stabilizzazione.</li>
+            <li>Le opzioni 5e forniscono calcoli separati, non un simulatore completo: modificatori e CD vengono forniti dall'utente, il tiro critico ai danni va indicato manualmente e competenze, azioni e flusso dei turni non sono automatizzati.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Magia e riposo</h2>
+          <ul>
+            <li>Slot giornalieri calcolati per classe e livello; Mago/Elfo usano magia arcana, Chierico/Druido/Paladino magia divina.</li>
+            <li>Il database contiene 36 incantesimi (cerchi 1–3); si possono preparare, lanciare e consumare slot. La tabella degli slot contempla cerchi più alti, ma il catalogo presente è limitato ai primi tre.</li>
+            <li>Il DM può registrare un riposo lungo completato nella narrazione; il motore applica i recuperi e li riporta nella cronaca. In alternativa usa /riposo lungo per il party o /riposo breve.</li>
+            <li>Le regole opzionali di riposo 5e sono semplificate: riposo breve con dadi vita tramite /regola riposo breve; riposo lungo ripristina PF e slot e recupera fino a metà dei dadi vita, entro il livello.</li>
+            <li>Con /riposo lungo BECMI, in un luogo buio è previsto un controllo di imboscata notturna, con probabilità 1 su 1d8; il riposo in un ambiente illuminato è trattato come sicuro. Per un riposo narrato la sicurezza è valutata dal DM.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Esplorazione, luce e incontri</h2>
+          <ul>
+            <li>Un turno di esplorazione dura 10 minuti nei dungeon bui. Una torcia dura 6 turni; la sostituzione automatica da inventario è attiva per impostazione predefinita.</li>
+            <li>La luce ambientale sospende il consumo delle torce. L'ambiente può essere rilevato dalla narrazione del DM oppure impostato manualmente.</li>
+            <li>Nel buio totale il prompt applica una penalità di −4 al tiro per colpire e alla CA. È una regola personalizzata del progetto.</li>
+            <li>Incontri erranti nei dungeon: frequenza rara (ogni 4 turni, 1 su 1d8), normale (ogni 3, 1 su 1d6), frequente (ogni 2, 1 su 1d6), oppure disattivata; è previsto un cooldown.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Dadi e decisioni del Dungeon Master</h2>
+          <ul>
+            <li>Modalità Interattiva: il DM chiede al giocatore il tiro per le prove incerte e attende il risultato reale; dopo un attacco riuscito chiede separatamente il tiro dei danni. Il DM gestisce direttamente i tiri di mostri e pericoli.</li>
+            <li>Modalità Classica: il DM narra le prove mostrando i tiri e i calcoli; è disponibile anche il lancio automatico dei dadi locali.</li>
+            <li>Il progetto include tiri di reazione dei mostri 2d6 (da attacco immediato ad atteggiamento amichevole) e tiri di morale 2d6, richiesti dalle istruzioni al DM.</li>
+            <li>Iniziativa e sorpresa opzionali vengono calcolate solo su richiesta con /regola iniziativa e /regola sorpresa, non a ogni turno. Le abilità del Ladro usano /regola ladro con una soglia fornita dall'utente.</li>
+            <li>Il motore accetta le 15 condizioni standard e l'alias storico <code>impedito</code>, ma non applica i loro effetti né tiene i livelli di esaustione: questi restano al DM AI. Movimento, effetti degli incantesimi e molte procedure restano narrativi e possono variare.</li>
+          </ul>
+        </article>
+        <article class="panel rules-card">
+          <h2>Fonti aperte e idee per estensioni</h2>
+          <ul>
+            <li><a href="https://www.basicfantasy.org/downloads.html" target="_blank" rel="noopener noreferrer">Basic Fantasy RPG — download ufficiali</a>: gioco old-school vicino a BECMI, pubblicato con contenuti sotto CC BY-SA 4.0. Utile come riferimento per esplorazione, incontri, mostri, tesori e procedure da rendere deterministiche. Per riutilizzare materiale, verificare attribuzione e condizioni ShareAlike.</li>
+            <li><a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">Testo della licenza CC BY-SA 4.0</a>: attribuire la fonte, indicare le modifiche e distribuire gli adattamenti alle stesse condizioni.</li>
+            <li><a href="https://www.dndbeyond.com/srd" target="_blank" rel="noopener noreferrer">System Reference Document 5.2.1 (SRD 5.2.1)</a>: fonte di meccaniche rilasciate sotto CC BY 4.0. Per il materiale SRD utilizzato nel progetto si applica l'attribuzione richiesta: This work includes material from the System Reference Document 5.2.1 ("SRD 5.2.1") by Wizards of the Coast LLC, available at https://www.dndbeyond.com/srd. The SRD 5.2.1 is licensed under the Creative Commons Attribution 4.0 International License, available at https://creativecommons.org/licenses/by/4.0/legalcode. Il progetto adotta meccaniche, senza copiare testi, tabelle o illustrazioni dei manuali.</li>
+            <li>Non vengono riutilizzati contenuti, marchi, loghi o nomi proprietari da fonti non distribuite con una licenza aperta compatibile.</li>
+            <li>In creazione avventura puoi attivare sorpresa/iniziativa Basic Fantasy e abilità percentuali del Ladro: adattamenti homebrew con calcoli deterministici su comando, non risoluzioni automatiche a ogni turno.</li>
+            <li>Prossime estensioni sensate: procedure verificabili per trappole e porte segrete; morale e reazione risolti dal codice; ingombro, turni di guardia, tesori e assegnazione PE configurabili.</li>
+          </ul>
+          <p class="muted">Le licenze si applicano ai contenuti e alle versioni indicati dalle rispettive fonti: verificare sempre il testo aggiornato prima di integrare regole, tabelle o testi nel progetto.</p>
+        </article>
+      </div>
+    </div>
+  </main>
+</section>
 <script>
 let state = null;
 let activeId = null;
 let activeDiaryAdventureId = null;
-let processingOperations = 0;
 let databaseActivityOperations = 0;
 const PALETTE_NAMES = new Set(['red', 'forest', 'arcane', 'midnight']);
+
+async function loadAppVersion() {
+  const response = await fetch('/app.webmanifest', {cache:'no-cache'});
+  if (!response.ok) throw new Error(`Caricamento manifest non riuscito (${response.status}).`);
+  const manifest = await response.json();
+  if (typeof manifest.version !== 'string' || !manifest.version.trim()) {
+    throw new Error('Il manifest non contiene una versione valida.');
+  }
+  const version = manifest.version.trim();
+  const versionLabel = document.getElementById('appVersion');
+  versionLabel.textContent = `v${version}`;
+  versionLabel.setAttribute('aria-label', `Versione ${version}`);
+}
+
+loadAppVersion().catch(error => console.warn('Impossibile caricare la versione dal manifest.', error));
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -1297,13 +2297,6 @@ document.querySelectorAll('.palette-select').forEach(select => {
   select.addEventListener('change', () => applyPalette(select.value));
 });
 
-function setProcessing(active) {
-  processingOperations = Math.max(0, processingOperations + (active ? 1 : -1));
-  const indicator = document.getElementById('busyIndicator');
-  indicator.hidden = processingOperations === 0;
-  indicator.setAttribute('aria-hidden', String(indicator.hidden));
-}
-
 function setDatabaseActivity(active) {
   databaseActivityOperations = Math.max(0, databaseActivityOperations + (active ? 1 : -1));
   const indicator = document.getElementById('databaseSavingIndicator');
@@ -1313,23 +2306,33 @@ function setDatabaseActivity(active) {
 
 const WEB_COMMANDS = [
   {label:'/help', value:'/help', description:'Mostra la guida rapida.'},
+  {label:'/dm [messaggio]', value:'/dm ', description:'Invia una domanda o correzione direttamente al DM, anche su più righe, senza consumare un turno.'},
+  {label:'/info [messaggio]', value:'/info ', description:'Alias di /dm.'},
   {label:'/aiuto', value:'/aiuto', description:'Alias di /help.'},
   {label:'/help pdf', value:'/help pdf', description:'Genera il manuale comandi PDF.'},
   {label:'/comandi pdf', value:'/comandi pdf', description:'Alias per generare il manuale comandi PDF.'},
   {label:'/inventario [nome|party]', value:'/inventario ', description:'Mostra l’inventario di un personaggio o del party.'},
   {label:'/zaino [nome|party]', value:'/zaino ', description:'Alias di /inventario.'},
+  {label:'/livello', value:'/livello', description:'Verifica e applica gli avanzamenti dovuti per PE senza consumare un turno.'},
   {label:'/magia', value:'/magia', spellCommand:true, description:'Mostra grimorio e slot.'},
   {label:'/incantesimi', value:'/incantesimi', spellCommand:true, description:'Mostra grimorio e slot (comando per Chierici).'},
-  {label:'/grimorio', value:'/grimorio', description:'Alias per visualizzare grimorio e slot.'},
+  {label:'/grimorio', value:'/grimorio', description:'Mostra slot, incantesimi preparati e appresi compatibili.'},
+  {label:'/catalogo [personaggio]', value:'/catalogo ', description:'Mostra il catalogo generale della classe, anche per incantesimi non appresi.'},
+  {label:'/memorizza [incantesimo]', value:'/memorizza ', description:'Prepara o sostituisce un incantesimo; per scegliere usa “Nome: /memorizza nuovo | preparato”.'},
+  {label:'/lancia [incantesimo]', value:'/lancia ', description:'Lancia solo un incantesimo preparato con slot disponibile; specifica il personaggio con “Nome: /lancia …”.'},
+  {label:'/riposo', value:'/riposo', description:'Mostra come scegliere il tipo di riposo.'},
+  {label:'/riposo lungo', value:'/riposo lungo', description:'Applica una notte di riposo al party.'},
+  {label:'/riposo breve', value:'/riposo breve', description:'Applica una pausa BECMI; per il riposo breve 5e usa /regola.'},
   {label:'/torcia [on|off|auto]', value:'/torcia ', description:'Gestisce torce; completa con on, off o auto.'},
   {label:'/ambiente [tipo]', value:'/ambiente ', description:'Imposta taverna, citta, dungeon o auto.'},
   {label:'/incontri [frequenza]', value:'/incontri ', description:'Usa raro, normale, frequente oppure off.'},
   {label:'/modalita [tipo]', value:'/modalita ', description:'Usa interattiva o classica.'},
+  {label:'/regola', value:'/regola help', description:'Mostra e applica le regole deterministiche selezionate per l’avventura.'},
   {label:'/scheda pdf', value:'/scheda pdf', description:'Esporta la scheda del primo eroe del party.'},
   {label:'/mappa pdf', value:'/mappa pdf', description:'Esporta la mappa tattica PDF.'},
   {label:'/esporta', value:'/esporta', description:'Esporta la cronaca della campagna.'},
   {label:'/esporta mappa', value:'/esporta mappa', description:'Esporta la mappa tattica PDF.'},
-  {label:'/esporta scheda', value:'/esporta scheda', description:'Esporta le schede PDF del party.'},
+  {label:'/esporta scheda', value:'/esporta scheda', description:'Scarica le schede PDF del party, in ZIP se sono più di una.'},
   {label:'/suoni [test|prova]', value:'/suoni ', description:'Attiva/disattiva gli effetti o prova i suoni.'},
   {label:'/audio [test|prova]', value:'/audio ', description:'Alias di /suoni.'}
 ];
@@ -1340,18 +2343,25 @@ function closeSidebar() {
 }
 
 let activeInventoryName = null;
+let activeDrawerCommand = null;
+let drawerRequestId = 0;
+let inventoryReturnFocus = null;
 
-function openDrawer(title, content) {
+function openDrawer(title, content, inventoryName = null, drawerCommand = null) {
   closeSidebar();
-  activeInventoryName = null;
+  inventoryReturnFocus = document.activeElement;
+  activeInventoryName = inventoryName;
+  activeDrawerCommand = drawerCommand;
+  drawerRequestId += 1;
   document.getElementById('inventoryTitle').textContent = title;
   document.getElementById('inventoryContent').replaceChildren(document.createTextNode(content));
   document.body.classList.add('inventory-open');
   document.getElementById('inventoryPanel').setAttribute('aria-hidden', 'false');
+  document.getElementById('inventoryClose').focus();
 }
 
 function openCommandsDrawer() {
-  closeSidebar();
+  openDrawer('Comandi disponibili', '');
   const content = document.getElementById('inventoryContent');
   content.replaceChildren();
   const adventure = state?.adventures.find(item => item.id === activeId);
@@ -1382,15 +2392,23 @@ function openCommandsDrawer() {
     list.appendChild(item);
   });
   content.appendChild(list);
-  document.getElementById('inventoryTitle').textContent = 'Comandi disponibili';
-  document.body.classList.add('inventory-open');
-  document.getElementById('inventoryPanel').setAttribute('aria-hidden', 'false');
 }
 
 function closeInventory() {
+  const panel = document.getElementById('inventoryPanel');
+  const focusIsInside = panel.contains(document.activeElement);
   document.body.classList.remove('inventory-open');
-  document.getElementById('inventoryPanel').setAttribute('aria-hidden', 'true');
   activeInventoryName = null;
+  activeDrawerCommand = null;
+  drawerRequestId += 1;
+  if (focusIsInside) {
+    const focusTarget = inventoryReturnFocus?.isConnected
+      ? inventoryReturnFocus
+      : document.getElementById('commandsBtn');
+    focusTarget?.focus();
+  }
+  inventoryReturnFocus = null;
+  panel.setAttribute('aria-hidden', 'true');
 }
 
 document.getElementById('sidebarToggle').onclick = () => {
@@ -1425,6 +2443,16 @@ async function api(url, data, trackDatabaseActivity = Boolean(data)) {
   }
 }
 
+let authenticated = false;
+let presenceInFlight = false;
+
+async function updatePresence() {
+  if (!authenticated || presenceInFlight) return;
+  presenceInFlight = true;
+  try { await api('/api/presence', {}, false); }
+  finally { presenceInFlight = false; }
+}
+
 let refreshing = false;
 let renderedAdventureId = null;
 let renderedStorySnapshot = '';
@@ -1433,9 +2461,11 @@ let storyPageIndex = 0;
 const STORY_PAGE_LINE_LIMIT = 60;
 
 function showLogin(message = '') {
+  authenticated = false;
   document.getElementById('gameView').hidden = true;
   document.getElementById('adminView').hidden = true;
   document.getElementById('cemeteryView').hidden = true;
+  document.getElementById('rulesView').hidden = true;
   document.getElementById('loginView').hidden = false;
   document.getElementById('loginMessage').textContent = message;
   activeId = null;
@@ -1447,9 +2477,12 @@ function showLogin(message = '') {
 }
 
 async function showGame(user) {
+  authenticated = true;
+  await updatePresence();
   document.getElementById('loginView').hidden = true;
   document.getElementById('adminView').hidden = true;
   document.getElementById('cemeteryView').hidden = true;
+  document.getElementById('rulesView').hidden = true;
   document.getElementById('gameView').hidden = false;
   document.getElementById('currentUser').textContent = user.username;
   document.getElementById('adminBtn').hidden = !user.is_admin;
@@ -1479,6 +2512,13 @@ document.getElementById('logoutBtn').onclick = async () => {
 
 document.getElementById('adminBtn').onclick = openAdmin;
 document.getElementById('adminLogoutBtn').onclick = () => document.getElementById('logoutBtn').click();
+document.getElementById('rulesBtn').onclick = openRules;
+document.getElementById('rulesLogoutBtn').onclick = () => document.getElementById('logoutBtn').click();
+document.getElementById('rulesBack').onclick = () => {
+  document.getElementById('rulesView').hidden = true;
+  document.getElementById('gameView').hidden = false;
+  document.getElementById('rulesBtn').focus();
+};
 document.getElementById('cemeteryBtn').onclick = () => {
   closeSidebar();
   closeInventory();
@@ -1505,9 +2545,21 @@ async function openAdmin() {
   await loadAdmin();
 }
 
+function openRules() {
+  closeSidebar();
+  closeInventory();
+  document.getElementById('gameView').hidden = true;
+  document.getElementById('adminView').hidden = true;
+  document.getElementById('cemeteryView').hidden = true;
+  document.getElementById('rulesView').hidden = false;
+  document.getElementById('rulesTitle').focus();
+}
+
 async function loadAdmin() {
   const list = document.getElementById('adminUsers');
+  const adventures = document.getElementById('adminAdventures');
   list.textContent = 'Caricamento account...';
+  adventures.textContent = 'Caricamento avventure...';
   document.getElementById('adminApiKeyStatus').textContent = 'Caricamento stato chiave API...';
   setDatabaseActivity(true);
   try {
@@ -1555,11 +2607,45 @@ async function loadAdmin() {
       }
     }
     list.append(rows);
+    adventures.replaceChildren();
+    if (!result.adventures.length) adventures.textContent = 'Nessuna avventura presente.';
+    for (const adventure of result.adventures) {
+      const row = document.createElement('div');
+      row.className = 'admin-user-row';
+      const details = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = adventure.titolo;
+      const date = document.createElement('div');
+      date.className = 'muted';
+      date.textContent = adventure.ultimo_messaggio
+        ? `Ultimo messaggio: ${adventure.ultimo_messaggio}` : 'Nessun messaggio registrato';
+      details.append(title, date);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'danger';
+      remove.textContent = 'Elimina';
+      remove.setAttribute('aria-label', `Elimina avventura ${adventure.titolo}`);
+      remove.onclick = async () => {
+        if (!confirm(`Eliminare definitivamente l'avventura "${adventure.titolo}" e la sua cronaca?`)) return;
+        remove.disabled = true;
+        try {
+          await api('/api/admin/delete-adventure', {adventure_id:adventure.id});
+          document.getElementById('cleanupAdventuresMessage').textContent = `Avventura "${adventure.titolo}" eliminata.`;
+          await loadAdmin();
+        } catch(e) {
+          document.getElementById('cleanupAdventuresMessage').textContent = e.message;
+          remove.disabled = false;
+        }
+      };
+      row.append(details, remove);
+      adventures.append(row);
+    }
     const key = result.api_key;
     document.getElementById('adminApiKeyStatus').textContent = key.configured
       ? `Configurata (${key.source}): ${key.masked}` : 'Nessuna chiave Gemini configurata.';
   } catch(e) {
     list.replaceChildren();
+    adventures.textContent = `Impossibile caricare le avventure: ${e.message}`;
     document.getElementById('adminApiKeyMessage').textContent = e.message;
   } finally {
     setDatabaseActivity(false);
@@ -1601,7 +2687,7 @@ document.getElementById('cleanupAdventuresBtn').onclick = async () => {
   try {
     const result = await api('/api/admin/cleanup-adventures', {});
     message.textContent = `Eliminate ${result.deleted} avventure.`;
-    await refresh();
+    await loadAdmin();
   } catch(e) { message.textContent = e.message; }
   finally { button.disabled = false; }
 };
@@ -1754,6 +2840,12 @@ async function refresh(force = false) {
 
   const list = document.getElementById('adventureList');
   list.innerHTML = '';
+  if (!state.adventures.length) {
+    list.textContent = 'Nessuna avventura con creatore online.';
+    list.className = 'muted';
+  } else {
+    list.className = '';
+  }
   state.adventures.forEach(a => {
     const wrap = document.createElement('div');
     wrap.className = 'adv-wrap';
@@ -1797,22 +2889,51 @@ async function refresh(force = false) {
   });
 
   const classSelect = document.getElementById('charClass');
-  const selectedClass = classSelect.value;
-  classSelect.innerHTML = state.classes.map(c =>
-    `<option value="${c.key}">${escapeHtml(c.nome)} (max Liv. ${c.livello_max})</option>`
-  ).join('');
-  if (state.classes.some(c => c.key === selectedClass)) classSelect.value = selectedClass;
+  const previousClass = classSelect.value;
   const raceSelect = document.getElementById('charRace');
-  const selectedRace = raceSelect.value;
+  const selectedRace = raceSelect.value || 'Umano';
   raceSelect.innerHTML = state.races.map(race =>
     `<option value="${escapeHtml(race)}">${escapeHtml(race)}</option>`
   ).join('');
   if (state.races.includes(selectedRace)) raceSelect.value = selectedRace;
+  const updateClassOptions = () => {
+    const selectedClass = classSelect.value || previousClass;
+    const matchingClasses = state.classes.filter(c => c.razza === raceSelect.value);
+    classSelect.innerHTML = matchingClasses.map(c =>
+      `<option value="${c.key}">${escapeHtml(c.nome)} (max Liv. ${c.livello_max})</option>`
+    ).join('');
+    if (matchingClasses.some(c => c.key === selectedClass)) classSelect.value = selectedClass;
+  };
+  updateClassOptions();
+  raceSelect.onchange = updateClassOptions;
   const moduleSelect = document.getElementById('advModule');
   const selectedModule = moduleSelect.value;
   moduleSelect.innerHTML = '<option value="">Scenario predefinito</option>' +
     state.modules.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
   if ([...moduleSelect.options].some(option => option.value === selectedModule)) moduleSelect.value = selectedModule;
+
+  const additionalRulesOptions = document.getElementById('additionalRulesOptions');
+  const selectedRules = new Set([...additionalRulesOptions.querySelectorAll('input:checked')].map(input => input.value));
+  additionalRulesOptions.replaceChildren();
+  state.additional_rules.forEach(rule => {
+    const label = document.createElement('label');
+    label.className = 'rules-option';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = rule.id;
+    checkbox.checked = selectedRules.has(rule.id);
+    const text = document.createElement('span');
+    const title = document.createElement('strong');
+    title.textContent = rule.titolo;
+    const description = document.createElement('span');
+    description.textContent = rule.descrizione;
+    const details = document.createElement('span');
+    details.className = 'muted';
+    details.textContent = `${rule.compatibilita} · ${rule.implementazione}`;
+    text.append(title, description, details);
+    label.append(checkbox, text);
+    additionalRulesOptions.appendChild(label);
+  });
 
   const partySelect = document.getElementById('advParty');
   const selectedParty = new Set([...partySelect.selectedOptions].map(option => option.value));
@@ -1867,7 +2988,10 @@ document.getElementById('joinSubmit').onclick = async event => {
     document.getElementById('joinDialog').close();
     selectAdventure(joiningAdventureId);
     await refresh();
-  } catch(e) { alert(e.message); }
+  } catch(e) {
+    alert(e.message);
+    try { await refresh(); } catch(refreshError) { reportPollingError(refreshError); }
+  }
   finally { button.disabled = false; }
 };
 
@@ -1877,12 +3001,29 @@ function renderAdventureList() {
   });
 }
 
+function magicButton(character) {
+  const className = character.classe?.trim().toLocaleLowerCase('it-IT');
+  const icons = {
+    mago: ['Grimorio', '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22z"/><path d="M4 5.5v16M8 7h8M8 11h8"/>'],
+    elfo: ['Grimorio', '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22z"/><path d="M4 5.5v16M8 7h8M8 11h8"/>'],
+    chierico: ['Preghiere', '<path d="M12 2v20M7 6h10M8 6c0 3 1.5 5 4 5s4-2 4-5M8 6c0 3-1.5 5-4 5M16 6c0 3 1.5 5 4 5M12 13c-3 0-5 2-5 5h10c0-3-2-5-5-5z"/>'],
+    druido: ['Incantesimi del druido', '<path d="M20.5 3.5C12 3 5.5 5.5 4 11c-1 3.5 1 6 4.5 6 5.5 0 9-6.5 12-13.5Z"/><path d="M3 21c3-5 7-8 13-11"/>'],
+    paladino: ['Preghiere', '<path d="M12 2v20M7 6h10M8 6c0 3 1.5 5 4 5s4-2 4-5M8 6c0 3-1.5 5-4 5M16 6c0 3 1.5 5 4 5M12 13c-3 0-5 2-5 5h10c0-3-2-5-5-5z"/>']
+  };
+  const icon = icons[className];
+  if (!icon) return '';
+  const [label, path] = icon;
+  const name = escapeHtml(character.nome);
+  return `<button class="magic-button" type="button" title="${label} di ${name}" aria-label="Mostra ${label.toLowerCase()} di ${name}" data-magic-character="${name}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${path}</svg></button>`;
+}
+
 function renderActive(allowAutoScroll = true) {
   const adv = state?.adventures.find(a => a.id === activeId && a.joined);
   const messages = document.getElementById('messages');
   const party = document.getElementById('party');
   const title = document.getElementById('partyAdventureTitle');
   document.getElementById('diaryBtn').disabled = !adv;
+  document.getElementById('editPartyBtn').hidden = !adv?.can_delete;
   if (!adv) {
     title.textContent = 'Nessuna avventura selezionata';
     const placeholder = '<div class="message">Seleziona una sessione a cui partecipi o unisciti a una sessione disponibile.</div>';
@@ -1939,13 +3080,126 @@ function renderActive(allowAutoScroll = true) {
     }
   }
   party.innerHTML = adv.party.map(name => {
-    const c = state.characters.find(x => x.nome === name);
-    return c ? `<div class="hero"><div class="party-hero-head"><strong>${escapeHtml(c.nome)}</strong><button class="inventory-button" type="button" title="Visualizza inventario" aria-label="Visualizza inventario di ${escapeHtml(c.nome)}" data-character="${escapeHtml(c.nome)}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.5 6V5a3.5 3.5 0 0 1 7 0v1M7 7h10a3 3 0 0 1 3 3v9H4v-9a3 3 0 0 1 3-3Z" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 12h8v4H8zM7 10v8M17 10v8" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>Classe: ${escapeHtml(c.classe)} | Razza: ${escapeHtml(c.razza || 'Umano')}<br>Liv. ${c.livello}<br>PF ${c.pf_attuali}/${c.pf_max} | CA ${c.ca}</div>` : '';
+    const c = state.characters.find(x => x.nome.toLocaleLowerCase() === name.toLocaleLowerCase());
+    if (!c) return `<div class="hero"><strong>${escapeHtml(name)}</strong><br><span class="muted">Scheda personaggio non trovata nel database.</span></div>`;
+    const safeName = escapeHtml(c.nome);
+    const ownerClass = c.owned_by_current_user ? '' : ' other-player';
+    const actions = c.owned_by_current_user
+      ? `<div class="hero-actions"><button class="inventory-button" type="button" title="Visualizza inventario" aria-label="Visualizza inventario di ${safeName}" data-character="${safeName}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.5 6V5a3.5 3.5 0 0 1 7 0v1M7 7h10a3 3 0 0 1 3 3v9H4v-9a3 3 0 0 1 3-3Z" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 12h8v4H8zM7 10v8M17 10v8" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${magicButton(c)}</div>`
+      : '';
+    const levelButton = c.owned_by_current_user && c.livello_disponibile
+      ? `<button class="level-up-button" type="button" data-character="${safeName}" title="Avanzamento di livello disponibile" aria-label="Avanza di livello ${safeName}">*</button>` : '';
+    return `<div class="hero${ownerClass}"><div class="party-hero-head"><span><strong>${safeName}</strong>${levelButton}</span>${actions}</div>Classe: ${escapeHtml(c.classe)} | Razza: ${escapeHtml(c.razza || 'Umano')}<br>Liv. ${c.livello}<br>PF ${c.pf_attuali}/${c.pf_max} | CA ${c.ca}</div>`;
   }).join('');
+  party.querySelectorAll('.level-up-button').forEach(button => {
+    button.onclick = () => advanceCharacterLevel(button);
+  });
   party.querySelectorAll('.inventory-button').forEach(button => {
     button.onclick = () => showInventory(button.dataset.character);
   });
+  party.querySelectorAll('.magic-button').forEach(button => {
+    button.onclick = () => showMagic(button.dataset.magicCharacter);
+  });
 }
+
+const EDIT_CHARACTER_FIELDS = [
+  ['livello', 'Livello', 'number'], ['allineamento', 'Allineamento', 'alignment'],
+  ['forza', 'Forza', 'number'], ['intelligenza', 'Intelligenza', 'number'],
+  ['saggezza', 'Saggezza', 'number'], ['destrezza', 'Destrezza', 'number'],
+  ['costituzione', 'Costituzione', 'number'], ['carisma', 'Carisma', 'number'],
+  ['pf_attuali', 'PF attuali', 'number'], ['pf_max', 'PF massimi', 'number'],
+  ['ca', 'Classe armatura', 'number'], ['mo', 'Monete oro', 'number'], ['pe', 'Esperienza', 'number'],
+  ['deceduto', 'Stato', 'death'], ['equip', 'Inventario (una voce per riga)', 'list'],
+  ['incantesimi_appresi', 'Incantesimi o preghiere appresi (uno per riga)', 'list'],
+  ['incantesimi_memorizzati', 'Incantesimi preparati (uno per riga)', 'list'],
+  ['slot_usati', 'Slot usati (JSON, es. {"1": 1})', 'json']
+];
+let editPartyAdventureId = null;
+let editPartyBaseline = null;
+let editPartyLoadSequence = 0;
+
+async function loadEditableCharacter() {
+  const sequence = ++editPartyLoadSequence;
+  const button = document.getElementById('editPartySave');
+  const container = document.getElementById('editPartyFields');
+  const error = document.getElementById('editPartyError');
+  button.disabled = true;
+  editPartyBaseline = null;
+  container.replaceChildren();
+  error.textContent = '';
+  try {
+    const result = await api('/api/adventure/character-edit', {
+      operation:'load', adventure_id:editPartyAdventureId, character:document.getElementById('editPartyCharacter').value
+    }, false);
+    if (sequence !== editPartyLoadSequence || !document.getElementById('editPartyDialog').open) return;
+    editPartyBaseline = result.values;
+    EDIT_CHARACTER_FIELDS.forEach(([field, title, type]) => {
+      const label = document.createElement('label');
+      label.htmlFor = `edit-field-${field}`;
+      label.textContent = title;
+      const input = document.createElement(type === 'list' || type === 'json' ? 'textarea' : type === 'death' || type === 'alignment' ? 'select' : 'input');
+      input.id = label.htmlFor;
+      if (type === 'number') { input.type = 'number'; input.step = '1'; input.required = true; }
+      if (type === 'death' || type === 'alignment') {
+        const options = type === 'death' ? [['false', 'Non deceduto'], ['true', 'Deceduto']] : ['Legale', 'Neutrale', 'Caotico'].map(value => [value, value]);
+        options.forEach(([value, text]) => input.add(new Option(text, value)));
+      }
+      input.value = type === 'list' ? result.values[field].join('\n') : type === 'json' ? JSON.stringify(result.values[field]) : String(result.values[field]);
+      container.append(label, input);
+    });
+    button.disabled = false;
+  } catch(e) { if (sequence === editPartyLoadSequence) error.textContent = e.message; }
+}
+
+document.getElementById('editPartyBtn').onclick = () => {
+  const adventure = state?.adventures.find(item => item.id === activeId && item.joined && item.can_delete);
+  if (!adventure) return;
+  editPartyAdventureId = adventure.id;
+  const select = document.getElementById('editPartyCharacter');
+  select.replaceChildren(...adventure.party.map(name => new Option(name, name)));
+  closeSidebar();
+  document.getElementById('editPartyDialog').showModal();
+  loadEditableCharacter();
+};
+document.getElementById('editPartyCharacter').onchange = loadEditableCharacter;
+document.getElementById('editPartyCancel').onclick = () => document.getElementById('editPartyDialog').close();
+document.getElementById('editPartyDialog').addEventListener('close', () => { editPartyLoadSequence++; editPartyBaseline = null; });
+document.getElementById('editPartyForm').onsubmit = async event => {
+  event.preventDefault();
+  if (!editPartyBaseline) return;
+  const button = document.getElementById('editPartySave');
+  const error = document.getElementById('editPartyError');
+  try {
+    const changes = {};
+    for (const [field, , type] of EDIT_CHARACTER_FIELDS) {
+      const raw = document.getElementById(`edit-field-${field}`).value;
+      let value;
+      if (type === 'number') {
+        if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`Inserisci un intero valido per ${field}.`);
+        value = Number(raw);
+      } else if (type === 'death') value = raw === 'true';
+      else if (type === 'list') value = raw.split('\n').map(item => item.trim()).filter(Boolean);
+      else if (type === 'json') {
+        try { value = JSON.parse(raw); } catch { throw new Error('Il JSON degli slot usati non è valido.'); }
+      } else value = raw;
+      if (JSON.stringify(value) !== JSON.stringify(editPartyBaseline[field])) changes[field] = value;
+    }
+    if (!Object.keys(changes).length) throw new Error('Nessuna modifica da salvare.');
+    button.disabled = true;
+    document.getElementById('editPartyCharacter').disabled = true;
+    await api('/api/adventure/character-edit', {
+      operation:'save', adventure_id:editPartyAdventureId, character:document.getElementById('editPartyCharacter').value,
+      baseline:editPartyBaseline, changes
+    });
+    document.getElementById('editPartyDialog').close();
+    await refresh(true);
+    document.getElementById('output').textContent = 'Correzioni salvate.';
+  } catch(e) { error.textContent = e.message; }
+  finally {
+    document.getElementById('editPartyCharacter').disabled = false;
+    if (editPartyBaseline) button.disabled = false;
+  }
+};
 
 document.getElementById('storyPrevious').onclick = () => {
   if (storyPageIndex > 0) {
@@ -1966,22 +3220,48 @@ document.getElementById('storyNext').onclick = () => {
   }
 };
 
-async function showInventory(name) {
-  if (document.body.classList.contains('inventory-open') && activeInventoryName === name) {
-    closeInventory();
-    return;
+async function advanceCharacterLevel(button) {
+  const name = button.dataset.character;
+  const adventureId = activeId;
+  button.disabled = true;
+  try {
+    const result = await api('/api/action', {adventure_id:adventureId, action:`${name}: /livello`});
+    await refresh();
+    openDrawer(`Avanzamento - ${name}`, result.output || 'Nessun avanzamento disponibile.');
+  } catch(e) {
+    document.getElementById('output').textContent = e.message;
+    button.disabled = false;
   }
-  activeInventoryName = name;
-  openDrawer(`Inventario - ${name}`, 'Caricamento inventario...');
+}
+
+async function showCharacterDrawer(name, title, command, loading, emptyMessage) {
+  openDrawer(title, loading, name, command);
+  const requestId = drawerRequestId;
   try {
     const result = await api('/api/action', {
       adventure_id:activeId,
-      action:`/inventario ${name}`
+      action:`${command} ${name}`
     });
-    if (activeInventoryName === name) document.getElementById('inventoryContent').textContent = result.output || 'Inventario vuoto.';
+    if (requestId === drawerRequestId) document.getElementById('inventoryContent').textContent = result.output || emptyMessage;
   } catch(e) {
-    if (activeInventoryName === name) document.getElementById('inventoryContent').textContent = e.message;
+    if (requestId === drawerRequestId) document.getElementById('inventoryContent').textContent = e.message;
   }
+}
+
+async function showMagic(name) {
+  if (document.body.classList.contains('inventory-open') && activeInventoryName === name && activeDrawerCommand === '/magia') {
+    closeInventory();
+    return;
+  }
+  await showCharacterDrawer(name, `Incantesimi - ${name}`, '/magia', 'Caricamento incantesimi...', 'Nessun incantesimo disponibile.');
+}
+
+async function showInventory(name) {
+  if (document.body.classList.contains('inventory-open') && activeInventoryName === name && activeDrawerCommand === '/inventario') {
+    closeInventory();
+    return;
+  }
+  await showCharacterDrawer(name, `Inventario - ${name}`, '/inventario', 'Caricamento inventario...', 'Inventario vuoto.');
 }
 
 async function openDiary() {
@@ -2106,6 +3386,7 @@ document.getElementById('createChar').onclick = async (event) => {
 
 document.getElementById('newBtn').onclick = () => {
   if (!state.my_characters.length) { alert('Crea prima almeno un personaggio.'); return; }
+  document.querySelectorAll('#additionalRulesOptions input').forEach(input => { input.checked = false; });
   document.getElementById('adventureDialog').showModal();
 };
 document.getElementById('createAdv').onclick = async (event) => {
@@ -2115,25 +3396,58 @@ document.getElementById('createAdv').onclick = async (event) => {
   if (!party.length) { alert('Seleziona almeno un personaggio.'); return; }
   const send = document.getElementById('sendBtn');
   send.disabled = true;
-  setProcessing(true);
   try {
     const result = await api('/api/adventure',{
       titolo:document.getElementById('advTitle').value,
       party,
       modulo:document.getElementById('advModule').value,
-      modalita:document.getElementById('advMode').value
+      modalita:document.getElementById('advMode').value,
+      regole_aggiuntive:[...document.querySelectorAll('#additionalRulesOptions input:checked')].map(input => input.value)
     });
     activeId = result.adventure.id;
     document.getElementById('adventureDialog').close();
     await refresh();
   } catch(e) { alert(e.message); }
-  finally { send.disabled = false; setProcessing(false); }
+  finally { send.disabled = false; }
 };
 
 document.getElementById('sendBtn').onclick = sendAction;
 document.getElementById('action').onkeydown = e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAction(); }
 };
+function isExportCommand(action) {
+  const command = action.trim().toLowerCase().replace(/\s+/g, ' ');
+  return command === '/help pdf' || command === '/comandi pdf' || command.startsWith('/esporta') ||
+    command === '/scheda pdf' || command === '/schedapdf' || command.startsWith('/mappa pdf') ||
+    command.startsWith('/mappapdf') || command === '/export mappa' || command.startsWith('/export ') ||
+    command === '/salva_cronaca';
+}
+
+async function downloadExport(command) {
+  const response = await fetch('/api/export', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({adventure_id:activeId, command})
+  });
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result.error || `Errore HTTP ${response.status}`);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const filename = encodedName ? decodeURIComponent(encodedName) : 'esportazione';
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
+}
+
 async function sendAction() {
   if (!activeId) { alert('Seleziona un\'avventura.'); return; }
   const actionInput = document.getElementById('action');
@@ -2141,9 +3455,15 @@ async function sendAction() {
   if (!action) return;
   const send = document.getElementById('sendBtn');
   send.disabled = true;
-  setProcessing(true);
-  document.getElementById('output').textContent = 'Il Dungeon Master sta valutando...';
+  document.getElementById('output').textContent = isExportCommand(action) ? 'Preparazione del download...' : 'Il Dungeon Master sta valutando...';
   try {
+    if (isExportCommand(action)) {
+      const filename = await downloadExport(action);
+      actionInput.value = '';
+      document.getElementById('output').textContent = '';
+      openDrawer('Esportazione', `Download avviato: ${filename}`);
+      return;
+    }
     const result = await api('/api/action',{adventure_id:activeId,action});
     actionInput.value = '';
     document.getElementById('output').textContent = '';
@@ -2151,12 +3471,13 @@ async function sendAction() {
     if (result.slash === true && typeof result.output === 'string') {
       const command = action.trim().split(/\s+/, 1)[0];
       openDrawer(`Risultato ${command}`, result.output || 'Nessun contenuto da mostrare.');
+    } else if (typeof result.rule_result === 'string') {
+      openDrawer('Esito deterministico /regola', result.rule_result);
     }
   } catch(e) {
     document.getElementById('output').textContent = e.message;
   } finally {
     send.disabled = false;
-    setProcessing(false);
   }
 }
 
@@ -2168,14 +3489,29 @@ async function initialize() {
   } catch(e) { showLogin(e.message); }
 }
 
+function reportPollingError(error) {
+  if (error.message === 'Accedi per continuare.') showLogin('La sessione è scaduta. Accedi di nuovo.');
+  else {
+    console.error('Aggiornamento della sessione non riuscito:', error);
+    document.getElementById('status').textContent = error.message;
+  }
+}
+
 initialize();
 window.setInterval(async () => {
   try { await refresh(); }
-  catch(e) {
-    if (e.message === 'Accedi per continuare.') showLogin('La sessione è scaduta. Accedi di nuovo.');
-    else document.getElementById('status').textContent = e.message;
-  }
+  catch(e) { reportPollingError(e); }
 }, 2500);
+window.setInterval(async () => {
+  try { await updatePresence(); }
+  catch(e) { reportPollingError(e); }
+}, 10000);
+document.addEventListener('visibilitychange', async () => {
+  if (!document.hidden && authenticated) {
+    try { await updatePresence(); await refresh(); }
+    catch(e) { reportPollingError(e); }
+  }
+});
 </script>
 </body>
 </html>
@@ -2200,7 +3536,7 @@ def main():
 
     server = ThreadingHTTPServer((HOST, PORT), WebHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"D&D Scatola Rossa web: {url}")
+    print(f"Avventure Fantasy web: {url}")
     print("Premi Ctrl+C per fermare il server.")
     if not IS_RENDER:
         try:

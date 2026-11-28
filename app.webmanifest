@@ -1,6 +1,7 @@
 {
-  "name": "D&D - Scatola Rossa",
-  "short_name": "D&D Scatola Rossa",
+  "name": "Avventure Fantasy",
+  "short_name": "Avventure Fantasy",
+  "version": "1.1",
   "id": "/",
   "start_url": "/",
   "scope": "/",
@@ -10,25 +11,19 @@
   "theme_color": "#9c1c20",
   "icons": [
     {
-      "src": "/imgs/app-icon-192.png",
+      "src": "/imgs/app-icon-192.png?v=3",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/imgs/app-icon-512.png",
+      "src": "/imgs/app-icon-512.png?v=3",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/imgs/app-icon-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "maskable"
-    },
-    {
-      "src": "/imgs/app-icon.svg",
+      "src": "/imgs/app-icon.svg?v=3",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"

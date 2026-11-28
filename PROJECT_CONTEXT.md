@@ -40,9 +40,11 @@ La pagina usa API HTTP JSON e riusa funzioni di `dnd-fork.py` per personaggi, av
 - login con cookie HttpOnly, logout e provisioning account riservato all'amministratore;
 - gestione account JSON locale oppure tabella PostgreSQL `web_users` remota, con hash/salt scrypt, reimpostazione password e revoca degli account;
 - pagina amministrativa per chiave Gemini, gestione account e pulizia di tutte le avventure (comprese quelle iniziali o senza proprietario);
+- pagina `Regole applicate`, accessibile dal pulsante `?` accanto ad Amministrazione per tutti gli utenti autenticati, con riepilogo delle meccaniche, limiti dell'IA e fonti aperte;
+- catalogo modulare `regole_aggiuntive.py` con opzioni selezionabili per avventura, whitelist API e istruzioni al DM per sorpresa/iniziativa e abilità percentuali del Ladro; le selezioni sono conservate nello stato dungeon JSON;
 - personaggi associati all'account che li crea, eliminabili dall'interfaccia; l'eliminazione li rimuove dai party delle avventure ma è bloccata se il personaggio è l'ultimo membro di un'avventura;
 - i personaggi morti sono persistiti e mostrati nel Cimitero degli Eroi con il titolo dell'avventura in cui sono caduti; non sono ammessi ad azioni di gioco, nuove avventure o join; risultati dei comandi slash esposti nel drawer condiviso con l'inventario;
-- elenco delle avventure condivise e join con un personaggio proprio;
+- elenco e join delle sole avventure con creatore online, verificato anche dal server al join; la presenza usa `web_sessions.last_seen_at` e un heartbeat ogni 10 secondi con timeout di 90 secondi, indipendente dal polling della cronaca; le avventure senza proprietario non vengono elencate;
 - azioni e risposte Gemini salvate nel database configurato e visualizzate dagli altri partecipanti tramite polling ogni 2,5 secondi;
 - azioni concorrenti serializzate per singola avventura per preservare l'ordine del transcript;
 - eliminazione consentita solo al creatore dell'avventura;
@@ -122,6 +124,8 @@ Il database ha priorita una volta migrato. Evitare modifiche alla migrazione sen
 - Esportazione cronache Markdown.
 - Controllo automatico hash/manuale PDF all'avvio.
 
+La pagina web `Regole applicate` distingue i calcoli automatici implementati in `dnd-fork.py` dalle procedure delegate al prompt Gemini e dalle estensioni personalizzate. Tra le fonti aperte consigliate cita il Basic Fantasy RPG (CC BY-SA 4.0, riferimento old-school) e gli SRD ufficiali D&D 5.1/5.2.1 (CC BY 4.0, edizione diversa da BECMI): verificare licenze e attribuzione prima di integrare contenuti. Le opzioni aggiuntive per avventura sono definite in `regole_aggiuntive.py`, così descrizioni, validazione e istruzioni del DM restano raccolte in un modulo dedicato; la risoluzione resta affidata al DM AI.
+
 ## Struttura repository
 
 ```text
@@ -129,6 +133,7 @@ dnd-fork.py                 Entry point principale CLI
 dnd_fork.py                 Alias esatto del punto d'ingresso CLI
 dnd.py / dnd-v9_1_5.py      Copia storica della versione precedente
 dnd_web.py                  Entry point dell'interfaccia web e deploy Render
+regole_aggiuntive.py        Catalogo e istruzioni delle regole opzionali
 db_backend.py               Adattatore SQLite locale / PostgreSQL remoto
 web_auth.py                 Account JSON/DB, sessioni e partecipazione web
 utenti_web.json              Account giocatori runtime locale (ignorato da Git)
@@ -201,7 +206,7 @@ Cartella `suoni/`. Il motore prova prima player disponibili (`paplay`, `pw-play`
 Verifica minima:
 
 ```bash
-python -m compileall dnd-fork.py dnd_fork.py dnd.py dnd-v9_1_5.py db_manager.py dnd_web.py web_auth.py db_backend.py
+python -m compileall dnd-fork.py dnd_fork.py dnd.py dnd-v9_1_5.py db_manager.py dnd_web.py regole_aggiuntive.py web_auth.py db_backend.py
 ```
 
 Non esiste uno script ufficiale di test. Per una modifica mirata, creare o usare uno snippet diretto che eserciti la funzione modificata senza avviare Gemini o una partita interattiva. I test devono coprire: migrazioni SQLite, salvataggi JSON, calcoli BECMI, parsing comandi/dadi, generazione PDF e timeout/fallback API.

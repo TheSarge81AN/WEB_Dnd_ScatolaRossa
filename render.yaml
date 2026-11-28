@@ -3,7 +3,7 @@ services:
     name: dnd-scatola-rossa
     runtime: python
     plan: starter
-    buildCommand: pip install -r requirements.txt && python -m compileall -q dnd_web.py dnd_fork.py web_auth.py db_backend.py
+    buildCommand: pip install -r requirements.txt && python -m compileall -q dnd_web.py dnd_fork.py motore_regole.py regole_aggiuntive.py regole_sessione.py web_auth.py db_backend.py
     startCommand: python dnd_web.py
     healthCheckPath: /health
     disk:

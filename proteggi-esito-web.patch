@@ -1,0 +1,12 @@
+--- a/dnd_web.py
++++ b/dnd_web.py
+@@ -458,7 +458,8 @@
+             hero["nome"]: not hero.get("deceduto", False) and hero["pf_attuali"] > 0
+             for hero in party
+         }
+-        game.aggiorna_party_da_riquadro(party, response)
++        if not is_rule_resolution:
++            game.aggiorna_party_da_riquadro(party, response)
+         for hero in party:
+             if previously_alive[hero["nome"]] and (hero.get("deceduto") or hero["pf_attuali"] <= 0):
+                 hero["avventura_morte"] = adventure["titolo"]
