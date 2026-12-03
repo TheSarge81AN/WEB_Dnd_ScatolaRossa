@@ -1,5 +1,7 @@
 # 🐉 D&D Scatola Rossa (BECMI) - AI Dungeon Master per Terminale
 
+**Cerchi la versione web?** [AI_RPG_web](https://github.com/TheSarge81AN/AI_RPG_web), mantenuto da `TheSarge81AN`, offre un’interfaccia da browser e supporta BECMI e Ironsworn.
+
 Un gioco di ruolo testuale completo per terminale basato sulle regole storiche di **Dungeons & Dragons Edizione BECMI (Scatola Rossa, Frank Mentzer 1983)**, animato dall'intelligenza artificiale **Google Gemini** come Dungeon Master interattivo.
 
 Il progetto è sviluppato in **Python 3 puro** utilizzando esclusivamente la **Standard Library** (nessun `pip install` o libreria esterna richiesta).
